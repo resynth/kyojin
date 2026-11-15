@@ -100,6 +100,42 @@ def test_native_rows(segs, fresh_guard, capsys):
     assert "-- engram rows:" not in out.out                          # fast path: no downgrade warning
 
 
+def test_native_runtime_failure_falls_back(segs, fresh_guard, capsys, monkeypatch):
+    """A gather error at read time (not at construction: e.g. an O_DIRECT-less filesystem is only seen when the
+    first batch is submitted) must chain to the Python pool internally, with the one-time guard warning, and keep
+    returning the same bytes."""
+    seg, w, s, base = segs
+    reader = eg.make_reader(seg, allow_buffered=True, kind="native")
+    assert type(reader).__name__ == "NativeRowReader"
+    real = importlib.import_module("exllamav3.modules.dsv41_fn.engram_io")
+
+    calls = {"gather": 0}
+
+    class FakeLib:
+        def ds_engram_pool_gather(self, *a):
+            calls["gather"] += 1
+            return 1
+
+        def ds_engram_pool_free(self, *a):
+            return 0
+
+    monkeypatch.setattr(real, "_gather_lib", lambda: FakeLib())
+    try:
+        rows = [5, 6, 40, 63]
+        _check_rows(reader.read_rows(rows), rows, w, s)               # first call falls back, bytes intact
+        assert type(reader._fb).__name__ == "ParallelRowReader"
+        r1, b1 = reader.reads, reader.bytes_read
+        assert r1 > 0                                                 # fallback reads are accounted on our counters
+        _check_rows(reader.read_rows(rows), rows, w, s)               # subsequent calls stay on the fallback
+        assert calls["gather"] == 1
+        assert reader.reads > r1 and reader.bytes_read > b1           # counters accumulate, they do not reset
+    finally:
+        reader.close()
+    out = capsys.readouterr()
+    assert out.out.count("-- engram rows:") == 1
+    assert "'native' row reader unavailable" in out.out
+
+
 def test_downgrade_warns_once(segs, fresh_guard, capsys, monkeypatch):
     """A NativeRowReader build failure must make auto fall to the Python pool and emit the one-time guard
     warning exactly once across repeated make_reader calls (server-launch behavior; costs ~20% of prefill)."""

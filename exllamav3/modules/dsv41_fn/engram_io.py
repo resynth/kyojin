@@ -150,17 +150,44 @@ class NativeRowReader:
         # two private pools: `threads` deep for prefill batches, a small one for decode batches (waking 256 threads for 24 rows is slow)
         self._pool = lib.ds_engram_pool_new(threads) if private_pool else None
         self._small = lib.ds_engram_pool_new(min(16, threads)) if private_pool else None
+        self._fb = None                                    # Python-pool fallback, created on a gather failure
+        self._fb_seen = (0, 0)                             # (reads, bytes_read) of _fb already added to our counters
 
     def close(self):
         for name in ("_pool", "_small"):
             if getattr(self, name, None):
                 _gather_lib().ds_engram_pool_free(getattr(self, name))
                 setattr(self, name, None)
+        if self._fb is not None:
+            self._fb.close()
+            self._fb = None
         for fd in self.fds.values():
             os.close(fd)
         self.fds = {}
 
+    def _fallback(self, err):
+        """The C++ gather can fail at read time (e.g. an O_DIRECT-less filesystem is only noticed when the
+        first batch is submitted), not just at construction. Chain to the Python pool once — same bytes, the
+        one-time load-time guard warning — instead of surfacing the raw OSError to every caller."""
+        if self._fb is None:
+            from exllamav3.dsv41 import engram as _eg
+            self._fb = ParallelRowReader(self.segments, allow_buffered=not self.direct)
+            _eg._warn_slow_path("parallel", "native", f"native gather failed ({err})", buffered=not self.direct)
+        return self._fb
+
+    def _sync_fb_counters(self):
+        """Add the Python pool's new reads to this reader's counters. Mirroring the fallback's absolute totals
+        would make the counters drop (and lose the native reads) on the switch."""
+        fb = self._fb
+        self.reads += fb.reads - self._fb_seen[0]
+        self.bytes_read += fb.bytes_read - self._fb_seen[1]
+        self._fb_seen = (fb.reads, fb.bytes_read)
+
     def read_rows(self, rows) -> torch.Tensor:
+        if self._fb is not None:
+            out = self._fb.read_rows(rows)
+            self._sync_fb_counters()
+            return out
         r = torch.as_tensor(rows, dtype=torch.int64).contiguous()
         out = torch.empty(r.numel(), self.row_bytes, dtype=torch.uint8)
         if self._pool:
@@ -170,7 +197,10 @@ class NativeRowReader:
             err = _gather_lib().ds_engram_gather(self._fd, self._base, self._stride, self._nb, len(self.segments),
                                                  r.data_ptr(), r.numel(), out.data_ptr(), self.row_bytes, self.threads)
         if err:
-            raise IOError(f"ds_engram_gather failed ({err})")
+            fb = self._fallback(err)
+            out = fb.read_rows(rows)
+            self._sync_fb_counters()
+            return out
         self.reads += r.numel() * len(self.segments)
         self.bytes_read += self.reads * 4096
         return out

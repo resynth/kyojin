@@ -304,18 +304,17 @@ def _warn_slow_path(selected: str, requested: str, reason, buffered: bool):
     phase of a 32K-token prefill runs 6.4 s with native vs 22.2 s with parallel), so a silent downgrade costs ~20%
     of DS4.1 prefill. Covers both the backend downgrade and buffered reads (no O_DIRECT)."""
     global _SLOW_WARNED
-    if _SLOW_WARNED:
-        return
-    _SLOW_WARNED = True
     lines = []
     if selected != requested:
         lines.append(f"'{requested}' row reader unavailable ({reason}), using '{selected}'")
     if buffered:
         lines.append("O_DIRECT unsupported on this filesystem, reads are buffered (page-cache pressure)")
-    if lines:
-        print("-- engram rows: " + "; ".join(lines) + "; the native C++ gather pool is ~3.5x faster than the "
-              "Python pool on random 4 KiB row reads (remedy: install g++ so it can build, keep the tables on a "
-              "filesystem with O_DIRECT)", flush=True)
+    if not lines or _SLOW_WARNED:                    # a clean fast-path build does not latch the notice: a later
+        return                                       # runtime downgrade must still be able to print it
+    _SLOW_WARNED = True
+    print("-- engram rows: " + "; ".join(lines) + "; the native C++ gather pool is ~3.5x faster than the "
+          "Python pool on random 4 KiB row reads (remedy: install g++ so it can build, keep the tables on a "
+          "filesystem with O_DIRECT)", flush=True)
 
 
 def make_reader(segments, allow_buffered: bool = False, kind: str = None):
