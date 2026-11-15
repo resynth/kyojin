@@ -295,26 +295,56 @@ class DirectRowReader:
         return out
 
 
+_SLOW_WARNED = False
+
+
+def _warn_slow_path(selected: str, requested: str, reason, buffered: bool):
+    """One-time load-time notice when the Engram row readers could not use the fast path. The native C++ gather
+    pool is ~3.5x faster than the Python pool on random 4 KiB row reads (measured on the striped NVMe: the Engram
+    phase of a 32K-token prefill runs 6.4 s with native vs 22.2 s with parallel), so a silent downgrade costs ~20%
+    of DS4.1 prefill. Covers both the backend downgrade and buffered reads (no O_DIRECT)."""
+    global _SLOW_WARNED
+    if _SLOW_WARNED:
+        return
+    _SLOW_WARNED = True
+    lines = []
+    if selected != requested:
+        lines.append(f"'{requested}' row reader unavailable ({reason}), using '{selected}'")
+    if buffered:
+        lines.append("O_DIRECT unsupported on this filesystem, reads are buffered (page-cache pressure)")
+    if lines:
+        print("-- engram rows: " + "; ".join(lines) + "; the native C++ gather pool is ~3.5x faster than the "
+              "Python pool on random 4 KiB row reads (remedy: install g++ so it can build, keep the tables on a "
+              "filesystem with O_DIRECT)", flush=True)
+
+
 def make_reader(segments, allow_buffered: bool = False, kind: str = None):
     """Row reader for `segments` (see DirectRowReader). kind (default $EXL3_DSV41_ENGRAM_READER, else "auto"):
     "native"   C++ thread pool, O_DIRECT, no GIL (modules/dsv41_fn/engram_io.NativeRowReader; needs g++)
     "parallel" Python thread pool of O_DIRECT preadv calls (ParallelRowReader)
     "direct"   one O_DIRECT read at a time (DirectRowReader, no dependencies)
     "auto"     native, else parallel, else direct. Every reader returns the same bytes. Without O_DIRECT support on the
-               filesystem the readers fall back to buffered reads when `allow_buffered`."""
+               filesystem the readers fall back to buffered reads when `allow_buffered`. A downgrade (or the buffered
+               fallback) prints a one-time load-time warning; it costs a large multiple of prefill Engram time."""
     kind = kind or os.environ.get("EXL3_DSV41_ENGRAM_READER", "auto")
     order = {"auto": ("native", "parallel", "direct"), "native": ("native", "direct"),
              "parallel": ("parallel", "direct"), "direct": ("direct",)}[kind]
+    requested = order[0]
     err = None
     for k in order:
         try:
             if k == "direct":
-                return DirectRowReader(segments, allow_buffered=allow_buffered)
-            from ..modules.dsv41_fn.engram_io import NativeRowReader, ParallelRowReader
-            if k == "native":
-                th = int(os.environ.get("EXL3_DSV41_ENGRAM_THREADS", "0"))
-                return NativeRowReader(segments, allow_buffered=allow_buffered, **({"threads": th} if th else {}))
-            return ParallelRowReader(segments, allow_buffered=allow_buffered)
+                reader = DirectRowReader(segments, allow_buffered=allow_buffered)
+            else:
+                from ..modules.dsv41_fn.engram_io import NativeRowReader, ParallelRowReader
+                if k == "native":
+                    th = int(os.environ.get("EXL3_DSV41_ENGRAM_THREADS", "0"))
+                    reader = NativeRowReader(segments, allow_buffered=allow_buffered,
+                                             **({"threads": th} if th else {}))
+                else:
+                    reader = ParallelRowReader(segments, allow_buffered=allow_buffered)
+            _warn_slow_path(k, requested, err, buffered=allow_buffered and not getattr(reader, "direct", True))
+            return reader
         except (ImportError, OSError, subprocess.SubprocessError) as ex:     # no compiler / no O_DIRECT: next reader
             err = ex
             if k == "direct":
