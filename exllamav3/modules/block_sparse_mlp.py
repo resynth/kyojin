@@ -21,7 +21,7 @@ from ..util import profile_opt
 from ..util.knobs import knob_on
 from ..util.tensor import g_tensor_cache, buffered_interleaved_arange
 from .quant.exl3 import dec_workspace
-from ..util.row_inv import ROW_INV_MAX_ROWS, job_slices
+from ..util.row_inv import ROW_INV_MAX_ROWS, job_slices, GGUF_ROW_INV, GGUF_ROW_INV_MAX_ROWS, gguf_ri
 from .block_sparse_mlp_routing import (
     RoutingCFG, ROUTING_ACT_SIGMOID, ROUTING_ACT_SQRTSP,
     routing_std, routing_std_bias, routing_ds3, routing_dots, routing_sqrtsp, routing_sqrtsp_hash,
@@ -225,6 +225,32 @@ _FQ_MOE_IQ = os.environ.get("MCPM_FQ_MOE_IQ", "1") != "0"
 # HIP routed MMQ prefill MoE (rocm/gmmq, from Gufo / llama.cpp), default on with ROCm: Strix Halo Qwen3.8-Flash-Next UD-Q4_K_XL GGUF
 # served 8K prefill 13.5-15.8 -> 10.8 s, decode flat, N1 md5 identical, perplexity 3.1671 -> 3.1797. 0 = the grouped Triton path.
 _FQ_PF_GMMQ = os.environ.get("MCPM_FQ_PF_GMMQ", "1" if torch.version.hip else "0") == "1"
+# HIP routed F16-WMMA prefill MoE (rocm/routed_f16, Gufo's RoutedPairF16 / RoutedDownF16 kernels, gfx1151 only), default on with ROCm:
+# F16 operands instead of gmmq's q8_1 integer dots. Strix Halo Qwen3.8-Flash-Next UD-Q4_K_XL GGUF served 8K prefill median
+# 10.6 -> 7.8 s, decode flat, greedy md5 identical, perplexity 3.5401 -> 3.5404. Rows >= MCPM_FQ_PF_ROUTED_F16_MIN (default 1024);
+# fewer rows and other GPUs keep gmmq. 0 = gmmq.
+_FQ_PF_ROUTED_F16 = os.environ.get("MCPM_FQ_PF_ROUTED_F16", "1" if torch.version.hip else "0") == "1"
+# MCPM_FQ_PF_ROUTED_F16_COMBINE=1: the routing-weighted top-k sum of the routed F16 down rows in one HIP kernel (Gufo's MoeEpilogueVec4Kernel,
+# rocm/routed_f16) instead of torch's F32 broadcast multiply (R x top_k x K floats) + sum. Default on with ROCm; gfx1151 only (the routed F16
+# path's gate). Strix Halo Flash-Next GGUF: 8K prefill 7.50 -> 7.10 s, 157K-token prompt first token 117-120 -> 107-108 s. 0 = torch sum.
+_FQ_PF_ROUTED_F16_COMBINE = os.environ.get("MCPM_FQ_PF_ROUTED_F16_COMBINE", "1" if torch.version.hip else "0") == "1"
+# MCPM_FQ_PF_ROUTED_F16_SHARED=1: the gated shared expert joins the combine kernel (rocm/routed_f16 fq_routed_f16_combine_shared, Gufo's
+# MoeEpilogueVec4Kernel shared-expert term): the shared expert's half output is not widened to float, the shared-gate GEMM (N = 1), sigmoid,
+# multiply and add passes disappear (about 3 ms of the 6 per layer at 8K rows). Needs the combine flag; gfx1151 only (the routed F16 path's
+# gate). Default on with ROCm: a drop-one ABBA against the other three prefill-glue levers (Strix Halo Qwen3.8-Flash-Next GGUF, 8K prefill)
+# showed a reproducible ~3-4 % extra gain (6.34-6.42 -> 6.12-6.20 s). 0 = the separate gate GEMM + torch tail.
+_FQ_PF_ROUTED_F16_SHARED = os.environ.get("MCPM_FQ_PF_ROUTED_F16_SHARED", "1" if torch.version.hip else "0") == "1"
+_ROUTED_F16_ARCH = {}
+
+
+def _routed_f16_arch(device) -> bool:
+    """The routed F16 kernels are compiled for gfx1151 only (other targets get an empty kernel): route there only."""
+    if not torch.version.hip:
+        return False
+    i = device.index if device.index is not None else torch.cuda.current_device()
+    if i not in _ROUTED_F16_ARCH:
+        _ROUTED_F16_ARCH[i] = getattr(torch.cuda.get_device_properties(i), "gcnArchName", "").startswith("gfx1151")
+    return _ROUTED_F16_ARCH[i]
 # BOLT_FQ_MMVQ (default 1, CUDA): IQ experts (all 7 IQ formats, gate/up and down) take the llama.cpp mmvq-style slot-parallel decode MoE
 # (fq_mmvq.cu fq_moe_mmvq_grouped) instead of fq_moe_kq.cu. 0 = the previous kernels (A/B).
 _MQ_ID = {"iq2_xxs": 0, "iq2_xs": 1, "iq2_s": 2, "iq3_xxs": 3, "iq3_s": 4, "iq4_nl": 5, "iq4_xs": 6}
@@ -2161,6 +2187,82 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         ext.fq_mlp_shared_iq2xxs(xr, up.packed.reshape(I, -1, 66), h)
         return down.forward(h, params)
 
+    def _forward_foreign_prefill_routed_f16(self, x, y, fmts, selected_experts, routing_weights, params, out_dtype, eshape):
+        """HIP routed F16-WMMA prefill MoE (MCPM_FQ_PF_ROUTED_F16=1, gfx1151, rows >= MCPM_FQ_PF_ROUTED_F16_MIN): Gufo's paired
+        gate/up + SwiGLU and down kernels (rocm/routed_f16) over 128-row expert tiles; the routing-weighted sum in torch.
+        Gate/up Q4_K / Q5_K, down Q5_1 / Q8_0. Returns the block output or None (the caller falls back to gmmq)."""
+        G = {"q4_k": 12, "q5_k": 13, "q5_1": 7, "q8_0": 8}
+        R = y.shape[0]
+        if not _routed_f16_arch(y.device) or fmts[0] not in ("q4_k", "q5_k") or fmts[1] not in ("q5_1", "q8_0") or self.act_limit or \
+                self.activation_fn not in ("silu", None) or R < int(os.environ.get("MCPM_FQ_PF_ROUTED_F16_MIN", "1024")):
+            return None
+        if (self.num_local_experts or self.num_experts) != self.num_experts or not hasattr(ext, "fq_routed_f16_moe"):
+            return None
+        top_k = self.num_experts_per_tok
+        K, I, E, dev = y.shape[1], self.intermediate_size, self.num_experts, y.device
+        if tuple(selected_experts.shape) != (R, top_k) or K % 256 or I % 64 or E > 1024 or \
+                "gfx1151" not in torch.cuda.get_device_properties(dev).gcnArchName:
+            return None
+        tbl = getattr(self, "_fq_gmmq_ptrs", None)
+        if tbl is None or tbl[0] != self.gates[0].packed.data_ptr() or tbl[4] != dev:
+            mk = lambda ms: torch.tensor([m.packed.data_ptr() for m in ms], dtype=torch.int64, device=dev)
+            tbl = (self.gates[0].packed.data_ptr(), mk(self.gates), mk(self.ups), mk(self.downs), dev)
+            self._fq_gmmq_ptrs = tbl
+        _, g_p, u_p, d_p, _ = tbl
+        ids = selected_experts.to(torch.int32).contiguous()
+        counts = torch.bincount(ids.view(-1), minlength=E)
+        nt = (counts + 127) // 128
+        total = int(nt.sum())                                  # one host sync per layer
+        first = torch.cumsum(nt, 0) - nt
+        eidx = torch.repeat_interleave(torch.arange(E, device=dev), nt, output_size=total)
+        tiles = (eidx | ((torch.arange(total, device=dev) - first[eidx]) << 16)).to(torch.int32)
+        dn = torch.empty((R * top_k, K), dtype=torch.half, device=dev)
+        ext.fq_routed_f16_moe(y.to(torch.half).contiguous(), ids, counts.to(torch.int32), tiles, g_p, u_p, d_p,
+                              G[fmts[0]], G[fmts[1]], I, dn)
+        fused_sh = False
+        y_se = None
+        if _FQ_PF_ROUTED_F16_COMBINE and _FQ_PF_ROUTED_F16_SHARED and hasattr(ext, "fq_routed_f16_combine_shared") and K % 4 == 0 and \
+                self.shared_experts and self.shared_gate:
+            # the shared expert's down GEMM output stays half (the widen to float moves into the combine kernel), the gate GEMM (N = 1),
+            # sigmoid, multiply and add become the combine kernel's tail (fq_routed_f16_combine_shared)
+            gw = getattr(getattr(self.shared_gate, "inner", None), "weight", None)
+            if gw is not None and gw.dtype == torch.half and gw.numel() == K and gw.is_contiguous():
+                # nc2_down_half: the shared down GEMM keeps its fp16 output (the widen is in the combine kernel); out_dtype half keeps it at the end
+                y_se = self.shared_experts.forward(x, {**params, "moe_valu": True, "nc2_down_half": True} if _MOE_VALU else {**params, "nc2_down_half": True},
+                                                   out_dtype=torch.half)
+                try:
+                    x2 = x.view(R, K)
+                except RuntimeError:
+                    x2 = None
+                if x2 is not None and x2.dtype == torch.half and y_se.dtype == torch.half and y_se.is_contiguous() and y_se.numel() == R * K and x2.stride(1) == 1 \
+                        and x2.stride(0) % 4 == 0 and x2.data_ptr() % 8 == 0:
+                    final_hidden_states = torch.empty((R, K), dtype=torch.float, device=dev)
+                    ext.fq_routed_f16_combine_shared(dn, routing_weights.to(torch.float).reshape(R, top_k).contiguous(), y_se.view(R, K), x2,
+                                                     gw.view(-1), final_hidden_states)
+                    final_hidden_states = final_hidden_states.reshape(eshape)
+                    fused_sh = True
+                else:
+                    y_se = y_se.to(torch.float)
+        if fused_sh:
+            pass
+        elif _FQ_PF_ROUTED_F16_COMBINE and hasattr(ext, "fq_routed_f16_combine") and K % 4 == 0:
+            final_hidden_states = torch.empty((R, K), dtype=torch.float, device=dev)
+            ext.fq_routed_f16_combine(dn, routing_weights.to(torch.float).reshape(R, top_k).contiguous(), final_hidden_states)
+            final_hidden_states = final_hidden_states.reshape(eshape)
+        else:
+            w = routing_weights.to(torch.float).reshape(R, top_k, 1)
+            final_hidden_states = (dn.view(R, top_k, K) * w).sum(1).reshape(eshape)
+        if self.shared_experts and not fused_sh:
+            if y_se is None:
+                y_se = self.shared_experts.forward(x, {**params, "moe_valu": True} if _MOE_VALU else params)
+            if self.shared_gate:
+                ext.add_sigmoid_gate(y_se, self.shared_gate.forward(x, params), final_hidden_states)
+            else:
+                final_hidden_states += y_se
+        if out_dtype is not None:
+            final_hidden_states = final_hidden_states.to(out_dtype)
+        return final_hidden_states
+
     def _forward_foreign_prefill_gmmq(self, x, y, fmts, selected_experts, routing_weights, params, out_dtype, eshape):
         """HIP routed MMQ prefill MoE (MCPM_FQ_PF_GMMQ=1, rows >= MCPM_FQ_PF_GMMQ_MIN): llama.cpp's MMQ (q8_1 activations,
         integer dots on the raw GGUF blocks, via Gufo's gfx1151 port, rocm/gmmq) for gate, up and down, with a per-expert
@@ -2230,6 +2332,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             return None
         R = y.shape[0]
         fmts = self._fq_grouped_kq_ok(y)
+        if _FQ_PF_ROUTED_F16 and fmts is not None:
+            r = self._forward_foreign_prefill_routed_f16(x, y, fmts, selected_experts, routing_weights, params, out_dtype, eshape)
+            if r is not None:
+                return r
         if _FQ_PF_GMMQ and fmts is not None:
             r = self._forward_foreign_prefill_gmmq(x, y, fmts, selected_experts, routing_weights, params, out_dtype, eshape)
             if r is not None:
@@ -2419,6 +2525,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         params: dict,
         out_dtype: torch.dtype | None = None
     ) -> torch.Tensor:
+
+        if gguf_ri("moe") and not params.get("autosplit_measure") and \
+                2 <= x.numel() // x.shape[-1] <= GGUF_ROW_INV_MAX_ROWS and self._gguf_experts():
+            return self._forward_rows_single(x, params, out_dtype)
 
         if _ROW_CHUNK_MAX and self.coop_rows < x.numel() // x.shape[-1] <= \
                 (min(_ROW_CHUNK_MAX, _FUSED_3INST_MIN) if self.support_fused else _ROW_CHUNK_MAX) and self._row_chunk_ok() and \
@@ -3398,6 +3508,29 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         out = torch.zeros_like(scores)
         out.scatter_(1, top.indices, wv)
         return out
+
+
+    def _gguf_experts(self) -> bool:
+        from .foreign_linear import ForeignLinear
+        for lst in (self.ups, self.downs):
+            if lst and isinstance(lst[0], ForeignLinear):
+                return True
+        return False
+
+
+    def _forward_rows_single(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None) -> torch.Tensor:
+        # EXL3_GGUF_ROW_INV: the multi-row GGUF MoE paths (grouped prefill, per-expert token grouping + index_add) sum in another
+        # order and take other kernels than the one-row step; run every row through the one-row path so it gets its exact bits.
+        y = x.reshape(-1, x.shape[-1])
+        routed = params.pop("dec_routed", None)
+        outs = []
+        for a in range(y.shape[0]):
+            sub = {k: v for k, v in params.items() if k != "mlp_residual_out"}
+            if routed is not None:
+                sub["dec_routed"] = (routed[0][a:a + 1], routed[1][a:a + 1])
+            o = self.forward(y[a:a + 1].unsqueeze(0), sub, out_dtype)
+            outs.append(o.reshape(-1, o.shape[-1]).clone())
+        return torch.cat(outs).view(x.shape[:-1] + (outs[0].shape[-1],))
 
 
     def _row_chunk_ok(self) -> bool:

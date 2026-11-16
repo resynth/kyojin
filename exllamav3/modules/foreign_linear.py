@@ -27,6 +27,7 @@ from ..foreign_quant.gap_formats import dequant as gap_dequant
 from ..foreign_quant import triton_iq
 from ..foreign_quant import triton_gap
 from ..foreign_quant import triton_rows
+from ..util.row_inv import GGUF_ROW_INV, GGUF_ROW_INV_MAX_ROWS, gguf_ri
 _ROWS_TRITON = os.environ.get("BOLT_FQ_ROWS_TRITON", "1") != "0"
 # Q8_0 rows 2..16 on CUDA: the Triton _rows_q8_0 kernel (tuned on Strix Halo) takes 172 us per launch on the 3090 (330 launches per step = 57 ms of an
 # 87 ms N8 step on the 35B-A3B UD-Q4_K_XL, 75 % of device time); the C++ q8_1 GEMV (fq_gemv_q8_0) takes 70-80 us. HIP keeps the Triton kernel.
@@ -51,8 +52,9 @@ _FUSED = os.environ.get("BOLT_FQ_FUSED", "1") != "0"
 # and the mamba projections fell back to full dequant+matmul).
 # BOLT_FQ_GEMV=0 restores the fq_gemm_* path for A/B.
 _GEMV = os.environ.get("BOLT_FQ_GEMV", "1") != "0"
-# Row chunk of the unfused dequant+matmul path (transient fp16 bound).
-_UNFUSED_ROWS = int(os.environ.get("BOLT_FQ_UNFUSED_ROWS", "8192"))
+# Row chunk of the unfused dequant+matmul path (transient fp16 bound). Default 16384 with ROCm (gfx1151 Strix Halo: fewer, bigger GEMMs cut
+# dequant kernel-launch overhead at long prefill without moving the tolerance). CUDA keeps 8192 until measured there.
+_UNFUSED_ROWS = int(os.environ.get("BOLT_FQ_UNFUSED_ROWS", "16384" if torch.version.hip else "8192"))
 # NVFP4 E2M1 pair-table dot (fq_gemv.cuh: one shared float2 load per pair
 # instead of two replicated-e2m1 loads + nibble math). BOLT_FQ_PAIR=0
 # restores the direct dot for A/B.
@@ -78,18 +80,28 @@ _IQ_Q8_FN = {"iq3_xxs": "fq_gemv_iq3_xxs_q8", "iq2_s": "fq_gemv_iq2_s_q8", "iq3_
 _MMVQ_ON = os.environ.get("BOLT_FQ_MMVQ", "1") != "0"
 _MMVQ_FN = {"iq2_xxs": "fq_mmvq_iq2_xxs", "iq2_xs": "fq_mmvq_iq2_xs", "iq2_s": "fq_mmvq_iq2_s", "iq3_xxs": "fq_mmvq_iq3_xxs",
             "iq3_s": "fq_mmvq_iq3_s", "iq4_nl": "fq_mmvq_iq4_nl", "iq4_xs": "fq_mmvq_iq4_xs", "q5_k": "fq_mmvq_q5_k"}
-# BOLT_FQ_MMVQ_KQ: Q4_K / Q6_K decode rows (1..15) also through the mmvq kernel (llama.cpp vec_dot_q4_K / q6_K_q8_1). Default on for
-# CUDA (RTX 3090, 8B Q4_K_M served: N8 +28 %, N4 +11 %, N1 +4 %), off on ROCm until measured there; 0 / 1 forces.
-if os.environ.get("BOLT_FQ_MMVQ_KQ", "1" if (torch.version.cuda and not torch.version.hip) else "0") == "1":
-    _MMVQ_FN.update({"q4_k": "fq_mmvq_q4_k", "q6_k": "fq_mmvq_q6_k"})
+# BOLT_FQ_MMVQ_KQ: K-quant decode rows (1..15) through the mmvq kernel (llama.cpp vec_dot_q*_K_q8_1). Gate is per format:
+# BOLT_FQ_MMVQ_KQ_FMTS = comma list of q4_k,q6_k,q3_k. Default CUDA: all three (RTX 3090, 8B Q4_K_M served: N8 +28 %, N4 +11 %, N1 +4 %);
+# default ROCm: q3_k only (the other K-quants keep their measured HIP path). BOLT_FQ_MMVQ_KQ=0 turns all off, =1 forces all three.
+_KQ_ON = torch.version.cuda and not torch.version.hip
+_KQ_MMVQ_FMTS = {"0": (), "1": ("q4_k", "q6_k", "q3_k")}.get(
+    os.environ.get("BOLT_FQ_MMVQ_KQ", ""),
+    tuple(f for f in os.environ.get("BOLT_FQ_MMVQ_KQ_FMTS", "q4_k,q6_k,q3_k" if _KQ_ON else "q3_k").split(",") if f))
+_MMVQ_FN.update({f: "fq_mmvq_" + f for f in _KQ_MMVQ_FMTS if f in ("q4_k", "q6_k", "q3_k")})
 # BOLT_FQ_MMQ_FEW: Q8_0 / Q4_K / Q5_K / Q6_K rows from a per-format minimum up to 24 through the few-row int8-MMA kernel (fq_mmq_few.cu,
 # llama.cpp PR #31533 port, thresholds tuned there on an RTX 5090). CUDA only (sm_80+), off on ROCm; 0 / 1 forces. RTX 3090 served, 8 sessions:
 # 8B Q4_K_M N4 +15 %, N8 +54 % (different prompts) / +77 % (same prompt), N1 and 8K prefill unchanged; 35B-A3B GGUF N8 +21 % / +26 %.
 _MMQ_FEW = os.environ.get("BOLT_FQ_MMQ_FEW", "1" if (torch.version.cuda and not torch.version.hip) else "0") == "1"
-_MMQ_FEW_FMT = {"q8_0": 0, "q4_k": 1, "q5_k": 2, "q6_k": 3}
-_MMQ_FEW_MINR = {"q5_k": 3, "q4_k": 4, "q6_k": 4, "q8_0": 5}
+_MMQ_FEW_FMT = {"q8_0": 0, "q4_k": 1, "q5_k": 2, "q6_k": 3, "q3_k": 4, "iq4_xs": 5}
+_MMQ_FEW_MINR = {"q5_k": 3, "q4_k": 4, "q6_k": 4, "q8_0": 5, "q3_k": 4, "iq4_xs": 4}
+# IQ4_XS few-row MMQ only inside CUDA-graph capture (the batched decode steps). Eager calls with 4..24 rows are prompt-chunk tails: there the
+# int8 activations would change the prompt KV (single-session output and decode path differ from the 1-row mmvq route) for no speed gain.
+# BOLT_FQ_MMQ_FEW_IQ4XS_ANY=1 serves every 4..24-row call. The other formats keep the unconditional gate.
+_MMQ_FEW_CAPTURE_ONLY = () if os.environ.get("BOLT_FQ_MMQ_FEW_IQ4XS_ANY", "0") == "1" else ("iq4_xs",)
 _MMVQ_QK = {"iq4_nl": 32}
-_DEQ_IQ_ID = {"iq2_xs": 1, "iq2_s": 2, "iq3_xxs": 3, "iq3_s": 4, "iq4_nl": 5}   # fq_dequant_iq format ids (the others have native dequants already)
+_DEQ_IQ_ID = {"iq2_xs": 1, "iq2_s": 2, "iq3_xxs": 3, "iq3_s": 4, "iq4_nl": 5}
+if os.environ.get("BOLT_FQ_DEQ_Q3K", "1") != "0":   # CUDA and HIP
+    _DEQ_IQ_ID["q3_k"] = 10   # native Q3_K dequant (prefill dequant + GEMM; the torch gap_dequant is ~2.5x slower at 8K)   # fq_dequant_iq format ids (the others have native dequants already)
 # rows served by the mmvq kernel (8 columns per launch, so R/8 passes over the weights): the old IQ path above 16 rows dequantized the whole weight in torch
 # on every call (1.7 s for the 8B at ANY prompt length). Past ~64 rows the dequant + GEMM path is the better one again.
 _MMVQ_MAXR = int(os.environ.get("BOLT_FQ_MMVQ_MAXR", "64"))
@@ -272,8 +284,10 @@ class ForeignLinear(Module):
         if not flat.is_contiguous():
             flat = flat.contiguous()
         out: Optional[torch.Tensor] = None
-        if (_MMQ_FEW and self.format in _MMQ_FEW_FMT and _MMQ_FEW_MINR[self.format] <= R <= 24 and flat.dtype == torch.half
-                and K % 256 == 0 and K >= 2048 and hasattr(ext, "fq_mmq_few")):
+        ri = gguf_ri("fl") and 2 <= R <= GGUF_ROW_INV_MAX_ROWS   # row-invariant mode: every row gets the bits of the one-row launch
+        if (_MMQ_FEW and not ri and self.format in _MMQ_FEW_FMT and _MMQ_FEW_MINR[self.format] <= R <= 24 and flat.dtype == torch.half
+                and K % 256 == 0 and K >= 2048 and hasattr(ext, "fq_mmq_few")
+                and (self.format not in _MMQ_FEW_CAPTURE_ONLY or torch.cuda.is_current_stream_capturing())):
             N = self.out_features
             out = torch.empty((R, N), dtype=dtype if dtype in (torch.half, torch.float) else torch.half, device=dev)
             dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
@@ -284,14 +298,18 @@ class ForeignLinear(Module):
                 out = None
         if out is not None:
             pass
-        elif (_MMVQ_ON and self.format in _MMVQ_FN and flat.dtype == torch.half and R <= (min(_MMVQ_MAXR, FUSED_ROWS_MAX - 1) if self.format in ("q5_k", "q4_k", "q6_k") else _MMVQ_MAXR) and K % _MMVQ_QK.get(self.format, 256) == 0
+        elif (_MMVQ_ON and self.format in _MMVQ_FN and flat.dtype == torch.half and R <= (min(_MMVQ_MAXR, FUSED_ROWS_MAX - 1) if self.format in ("q5_k", "q4_k", "q6_k", "q3_k") else _MMVQ_MAXR) and K % _MMVQ_QK.get(self.format, 256) == 0
                 and hasattr(ext, _MMVQ_FN[self.format])):
             N = self.out_features
             out = torch.empty((R, N), dtype=dtype if dtype in (torch.half, torch.float) else torch.half, device=dev)
             dev_idx = dev.index if dev.index is not None else torch.cuda.current_device()
             qb = ext.fq_q8_scratch(dev_idx, R, K)
             ext.fq_quant_q8_1_rows(flat, qb)
-            getattr(ext, _MMVQ_FN[self.format])(qb, self.packed.reshape(N, -1), out)
+            if ri and R > 4:      # 5..8 columns launch 2 warps per row (other sum order than the one-row launch's 4): at most 4 columns per launch
+                for a in range(0, R, 4):
+                    getattr(ext, _MMVQ_FN[self.format])(qb[a:a + 4], self.packed.reshape(N, -1), out[a:a + 4])
+            else:
+                getattr(ext, _MMVQ_FN[self.format])(qb, self.packed.reshape(N, -1), out)
             if out.dtype != dtype:
                 out = out.to(dtype)
         elif (_ROWS_TRITON and flat.dtype == torch.half and (_ROWS_TRITON_Q8 or self.format != "q8_0")
@@ -427,3 +445,28 @@ class ForeignLinear(Module):
         if self.softcap != 0.0:
             ext.softcap(out, out, self.softcap)
         return out
+
+
+def pfe_f16_ok(m, x: torch.Tensor) -> bool:
+    """EXL3_PFE_FOREIGN=1 (default on with ROCm, gfx1151 only): a prefill projection that is a ForeignLinear (directly or as a Linear's
+    _ForeignInner, the GGUF load) with a float default output may be asked for half instead (out_dtype=torch.half): its fp16 GEMM output
+    holds the values the float path widens (`mmout.to(float)`), and the consumers that already take half from the EXL3 projections (the
+    GDN conv's in-kernel cast, the gated norm's z, the HC residual apply's y) widen in-kernel. Drops one full fp32 write + read per
+    projection (the f16 -> f32 copy kernel), and with a half output the N-chunk slice copies move half the bytes. Prefill GEMM widths only
+    (rows >= 1024); decode kernels that accumulate straight into a float output keep their dtype. 0 = the float path."""
+    if os.environ.get("EXL3_PFE_FOREIGN", "1" if torch.version.hip else "0") != "1" or not torch.version.hip or \
+            "gfx1151" not in torch.cuda.get_device_properties(x.device).gcnArchName:
+        return False
+    if isinstance(m, ForeignLinear):
+        fl, wrap = m, None
+    else:
+        inner = getattr(m, "inner", None)
+        fl, wrap = getattr(inner, "fl", None), m
+        if not isinstance(fl, ForeignLinear) or type(inner).__name__ != "_ForeignInner" or inner.bias is not None:
+            return False
+    if wrap is not None and (getattr(wrap, "lora_a_tensors", None) or wrap.pre_scale != 1.0 or wrap.post_scale != 1.0 or wrap.softcap != 0.0
+                             or wrap.out_features != wrap.out_features_unpadded or wrap.trim_padded_out):
+        return False
+    rows = x.numel() // x.shape[-1]
+    return rows >= 1024 and (wrap.out_dtype if wrap is not None else None) in (None, torch.float) and \
+        (fl.out_dtype or (wrap.out_dtype if wrap is not None else None)) == torch.float and fl.post_scale == 1.0 and fl.softcap == 0.0

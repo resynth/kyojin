@@ -331,9 +331,17 @@ class GDNLayerState:
             dtype = torch.bfloat16,
             device = "meta"
         )
+        # EXL3_GDN_STATE_BF16 (default on with CUDA): store the recurrent state in bf16; the kernel loads it to fp32, updates in
+        # fp32 and stores round-to-nearest bf16, halving the state traffic. RTX 3090, Qwen3.8-27B EXL3, 8 x 16K decode (graphs on):
+        # 232.0 -> 249.9 tok/s; 512 forced tokens after 32K: natural text PPL -0.21 % (KL 0.0004), copy text -0.03 % (KL 0.00003).
+        # GDN 128x128 heads only; KDA / other head dims and ROCm keep fp32. 0 = fp32.
+        self.state_bf16 = (
+            os.environ.get("EXL3_GDN_STATE_BF16", "1" if (torch.version.cuda and not torch.version.hip) else "0") == "1"
+            and not module.kda and module.k_head_dim == 128 and module.v_head_dim == 128
+        )
         self.recurrent_state = torch.empty(
             (max_batch_size, max_history + 1, module.num_v_heads, module.k_head_dim, module.v_head_dim),
-            dtype = torch.float,
+            dtype = torch.bfloat16 if self.state_bf16 else torch.float,
             device = "meta"
         )
         self.device = None
@@ -354,7 +362,7 @@ class GDNLayerState:
     def get_checkpoint_size(self):
         return (
             self.module.fdim_qkv * self.module.conv_kernel_size * 2 +
-            self.module.num_v_heads * self.module.k_head_dim * self.module.v_head_dim * 4
+            self.module.num_v_heads * self.module.k_head_dim * self.module.v_head_dim * (2 if self.state_bf16 else 4)
         )
 
 
@@ -444,7 +452,8 @@ class GDNLayerState:
         return ext.StateRewindJob(
             self.recurrent_state[slot, last_history + 1 - num_tokens].data_ptr(),
             self.recurrent_state[slot, 0].data_ptr(),
-            self.recurrent_state[slot, 0].numel(),
+            # num_elements counts fp32 words (the rewind kernel copies float4)
+            self.recurrent_state[slot, 0].numel() * self.recurrent_state.element_size() // 4,
         )
 
 
@@ -1314,6 +1323,9 @@ class GatedDeltaNet(Module):
         # buffer holds the same values and the consumer widens in-kernel: drops the widen copy, bit-exact
         if os.environ.get(env, "1") != "1" or "capture" in params or "quant_preserve" in params:
             return False
+        from .foreign_linear import pfe_f16_ok
+        if pfe_f16_ok(m, x):
+            return True
         from .quant import exl3 as _exl3
         rows = x.numel() // x.shape[-1]
         if not (_exl3._f32_via_f16 and rows >= _exl3._f32_via_f16_min_rows):
@@ -1904,7 +1916,13 @@ class GatedDeltaNet(Module):
 
             # Delta rule
             _nk, _kd, _mq = self.num_k_heads, self.k_dim, mixed_qkv
-            if self.blocked_gqa and not self.kda:
+            # EXL3_GDN_BLOCKED_KERNEL (default 1 with ROCm): chunk prefill of blocked-GQA files without the q / k duplication copy
+            # (302 MB per GDN layer per 8K chunk on the 35B-A3B GGUF): the HIP HF kernel pairs v head h with q / k head h % H; any
+            # other chunk path duplicates inside vendor/fla (bit-equal)
+            _blk = (self.blocked_gqa and not self.kda and seqlen >= self.num_v_heads and not save_history
+                    and os.environ.get("EXL3_GDN_BLOCKED_KERNEL", "1" if torch.version.hip else "0") == "1"
+                    and os.environ.get("EXL3_GDN_PF", "1") == "1" and _mq.dim() == 3)
+            if self.blocked_gqa and not self.kda and not _blk:
                 # Blocked pairing for grouped-v files: duplicate q/k heads
                 # blocked ([q,q] not interleaved) AFTER the depthwise conv and
                 # run the rule plain (nk == nv, no repeat). Bitwise vs repeat
@@ -1934,6 +1952,7 @@ class GatedDeltaNet(Module):
                 params = params,
                 channelwise_g = self.kda,
                 g_cumsum = g_cumsum,
+                blocked_gqa = _blk,
             )
             if ck is not None:
                 params.pop("kda_ckpt")

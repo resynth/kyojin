@@ -34,7 +34,7 @@ from loopguard import AnswerTap, loop_guard_default  # noqa: E402  (answer-phase
 import serve_compat  # noqa: E402  (vLLM-style token-id prompts, cache_salt, /tokenize, usage details)
 from l21_prompt_encode_cache import PromptEncodeCache  # noqa: E402  (incremental prompt encode)
 # serve_metrics.py is a symlink to the shared tools/strix_halo/serve_metrics.py
-from serve_metrics import Metrics
+from serve_metrics import Metrics, gpu_memory
 # serve_reqlog.py is a symlink to the shared tools/strix_halo/serve_reqlog.py: one line per request
 # lifecycle event (numbers and event names only, never prompt or reply text) plus a heartbeat while a job
 # is queued or prefilling, so "the client went silent" can be lined up with what the server was doing.
@@ -796,6 +796,30 @@ class ResidentEngine:
         tune_cache.install_pack(model_path)   # <pack>/tuning: GEMM autotune winners from qualify --stage autotune
         kernel_seed.install()   # shipped Triton kernels for this Triton version: nothing to compile on a first start
         jit_log.install()   # EXL3_LOG_JIT=1: one line per Triton compile
+        # Auto-N must see every whole component that will share part0 before it picks N.
+        # Model.from_config builds the module trees only (no weights) and Cache allocates
+        # when its model loads.  Declaring MTP/vision here, instead of after build(), is
+        # what makes auto-N subtract the drafter and vision tower from the part0 budget.
+        draft_model = draft_cache = None
+        if num_draft > 0:
+            draft_model = Model.from_config(self.config, component="mtp")
+            draft_cache = Cache(draft_model, max_num_tokens=ctx + 4096,
+                                max_history=max_history, max_batch_size=slots, **qkw)
+            if self.split.enabled:
+                self.split.add("mtp", draft_model, config=self.config,
+                               cache=draft_cache, load_order=1)
+        vision_tower = None
+        vision_error = None
+        if vision:
+            try:
+                vision_tower = Model.from_config(self.config, component="vision")
+            except Exception as exc:                    # noqa: BLE001 - a pack without vision is optional
+                vision_error = exc
+            else:
+                if self.split.enabled:
+                    # A placement/sizing error is a split error, not a missing tower: let it
+                    # fail startup rather than leave a partial SplitPlan declaration behind.
+                    self.split.add("vision", vision_tower, config=self.config, load_order=2)
         startup_health.stage("target weights")
         if self.split.enabled:
             # Auto-N needs the cache sizes and the target's actual bytes; the cache exists now.
@@ -821,13 +845,10 @@ class ResidentEngine:
         else:
             self.model.load(device="cuda:0", progressbar=False, callback=startup_health.load_callback())
         if num_draft > 0:
-            self.draft_model = Model.from_config(self.config, component="mtp")
-            self.draft_cache = Cache(self.draft_model, max_num_tokens=ctx + 4096,
-                                     max_history=max_history, max_batch_size=slots, **qkw)
+            self.draft_model = draft_model
+            self.draft_cache = draft_cache
             startup_health.stage("drafter weights")
             if self.split.enabled:
-                self.split.add("mtp", self.draft_model, config=self.config,
-                               cache=self.draft_cache, load_order=1)
                 self.split.load("mtp", self.draft_model, progressbar=False,
                                 callback=startup_health.load_callback(), max_chunk_size=4096)
             else:
@@ -844,8 +865,11 @@ class ResidentEngine:
                                         getattr(self.config, "vision_start_token_id", 0),
                                         getattr(self.config, "vision_end_token_id", 0),
                                         env_fingerprint=self.env_fingerprint)
-        if vision:
-            self.vision = self._load_vision()
+        if vision and vision_error is None:
+            self.vision = self._load_vision(vision_tower)
+        elif vision_error is not None:
+            print(f"serve: vision tower not loaded ({type(vision_error).__name__}: {vision_error}); image input disabled",
+                  flush=True)
         self.supports_vision = self.vision is not None
         if self.split.enabled:
             extra = []
@@ -958,15 +982,17 @@ class ResidentEngine:
         else:
             await asyncio.get_running_loop().run_in_executor(None, self._rebuild_generator)
 
-    def _load_vision(self):
+    def _load_vision(self, tower = None):
         """The vision tower (model.visual.*, fp16) next to the text model; None, with a log line, when the pack has none."""
         from exllamav3 import Model
         t0 = time.perf_counter()
         try:
             startup_health.stage("vision tower")
-            tower = Model.from_config(self.config, component="vision")
+            if tower is None:
+                tower = Model.from_config(self.config, component="vision")
             if self.split.enabled:
-                self.split.add("vision", tower, config=self.config, load_order=2)
+                if self.split.map("vision") is None:
+                    self.split.add("vision", tower, config=self.config, load_order=2)
                 self.split.load("vision", tower, progressbar=False,
                                 callback=startup_health.load_callback())
             else:
@@ -1480,7 +1506,8 @@ def create_app(engine: Any, model_id: str, template: str, admin_knobs: bool = Fa
     processing = 0  # admitted requests; closure, app config is immutable after startup
     running = 0     # sessions > 1: requests inside generate()
     app = web.Application(client_max_size=64 * 1024**2, middlewares=[startup_health.json_errors_middleware()])
-    app.update(engine=engine, model_id=model_id, template=template, queue=queue, metrics=Metrics())
+    app.update(engine=engine, model_id=model_id, template=template, queue=queue,
+               metrics=Metrics(server="glm", model=model_id, sessions=sessions, context=getattr(engine, "ctx", None)))
 
     # Request log: off unless KYOJIN_REQLOG_DIR names a directory, in which case every generation request gets a line
     # per lifecycle event (numbers and event names only, never prompt or reply text) plus an 'alive' heartbeat
@@ -1521,7 +1548,7 @@ def create_app(engine: Any, model_id: str, template: str, admin_knobs: bool = Fa
             raise web.HTTPBadRequest(reason="cache_salt is not supported by this engine")
         return salt
 
-    def observe(st: dict[str, Any], prompt_tokens: int) -> None:
+    def observe(st: dict[str, Any], prompt_tokens: int, queue_s: float = 0.0) -> None:
         # The MTP window is a fixed num_draft_tokens per round, so rounds = proposed / window
         # (exact except for a final window truncated by max_new_tokens). No generator -> no rounds.
         num_draft = int(getattr(getattr(engine, "greedy_generator", None), "num_draft_tokens", 0) or 0)
@@ -1533,7 +1560,7 @@ def create_app(engine: Any, model_id: str, template: str, admin_knobs: bool = Fa
             predicted=int(st.get("new_tokens", 0)),
             prefill_s=float(st.get("time_prefill") or 0.0), generate_s=float(st.get("time_generate") or 0.0),
             drafts=proposed // num_draft if proposed and num_draft else 0,
-            draft_tokens=proposed, accepted=accepted)
+            draft_tokens=proposed, accepted=accepted, queue_s=queue_s)
 
     async def health(_: web.Request) -> web.Response:
         return web.json_response({"status": "ok", "source": "kyojin", "model": model_id,
@@ -1652,13 +1679,15 @@ def create_app(engine: Any, model_id: str, template: str, admin_knobs: bool = Fa
                     if sessions == 1:
                         request_stats.update(getattr(engine, "last_stats", None) or {})
                     if request_stats:
-                        observe(request_stats, body.get("_prompt_tokens") or int(request_stats.get("prompt_tokens", 0)))
+                        observe(request_stats, body.get("_prompt_tokens") or int(request_stats.get("prompt_tokens", 0)),
+                                started - (body.get("_queued_at") or started))
                     log_job_done(rid, body, request_stats, started)
                     out.put_nowait(None)
                     if getattr(engine, "prefix_disk", None) is not None:
                         await engine.disk_save()      # the reply is out: the host copy of the new pages holds the lock, the write does not
             except Exception as exc:
                 lifecycle.job_error(rid, exc, started)
+                app["metrics"].failed()
                 out.put_nowait(exc)
             finally:
                 processing -= 1
@@ -2180,9 +2209,10 @@ def create_app(engine: Any, model_id: str, template: str, admin_knobs: bool = Fa
             cs = gen.get_cache_stats()
             kv = cs["used_tokens"] / cs["max_tokens"] if cs.get("max_tokens") else 0.0
         except Exception:                                        # noqa: BLE001
-            kv = 0.0
+            cs, kv = {}, 0.0
         return web.Response(body=app["metrics"].render(
-            processing=processing, deferred=queue.qsize(), kv_ratio=kv),
+            processing=processing, deferred=queue.qsize(), kv_ratio=kv, cache=cs,
+            gpu=gpu_memory(getattr(engine, "torch", None))),
             headers={"Content-Type": "text/plain; version=0.0.4; charset=utf-8"})
 
     if getattr(engine, "slot_store", None) is not None:
@@ -2319,7 +2349,9 @@ def main() -> None:
     apply_draft2s_default(args.model)
     warm = os.environ.get("EXL3_SERVE_WARMUP", "1") != "0"
     tune = warm and os.environ["EXL3_DENSE_GEMM_TUNE"] != "0" and float(os.environ.get("EXL3_SERVE_DTUNE_PRIME_S", "600")) > 0
-    stages = ["target weights", "drafter weights"] + ([] if args.no_vision else ["vision tower"]) + (["warm-up"] if warm else []) + (["dense GEMM tuning"] if tune else [])
+    stages = (["target weights"] + (["drafter weights"] if args.num_draft > 0 else [])
+              + ([] if args.no_vision else ["vision tower"])
+              + (["warm-up"] if warm else []) + (["dense GEMM tuning"] if tune else []))
     startup_health.check_model_dir("serve", args.model, ("config.json",))
     # A start with the dense GEMM tuning already cached is much shorter than the first one: keep their timings apart.
     startup_health.start("glm", stages, args.host, args.port, routes=ROUTES,
