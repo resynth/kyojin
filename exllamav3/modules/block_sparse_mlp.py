@@ -1374,11 +1374,12 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
 
     def _tier_register(self, device):
         """LayerTier when the expert store is on and this layer qualifies, else None (resident load)"""
-        if (device is None or torch.device(device).type != "cuda" or
-                self.cpu_split_first is not None or self.cpu_offload or
-                os.environ.get("EXL3_EXPERT_BUDGET_GIB", "") == ""):
+        # Cheap off check first: keep expert_store (numpy) out of a non-tiered load.
+        if os.environ.get("EXL3_EXPERT_BUDGET_GIB", "") == "":
             return None
-        from .expert_store import get_store
+        from .expert_store import get_store, tier_eligible
+        if not tier_eligible(self, device):
+            return None
         return get_store(self.config).register(self, device)
     def _moeg_ok(self):
         # Grouped prefill tier preconditions (see MOEG), evaluated once
@@ -3488,7 +3489,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
 
                     if self.tier is not None and not params.get("autosplit_measure"):
                         raise RuntimeError(f"{self.key}: tiered experts do not support the per-expert graph/DQ/torch path "
-                                           f"({count} rows on expert {expert_idx}); use the fused/grouped/WMMA paths")
+                                           f"({count} rows on expert {expert_idx}); use the fused/grouped/WMMA paths "
+                                           f"(a build without exl3_mgemm has no BC bszN tier: set "
+                                           f"EXL3_MOE_WMMA_MIN_ROWS=2 so multi-row verify uses WMMA)")
                     top_x = token_sorted[start:end]
                     w = weight_sorted[start:end].unsqueeze(1)
                     if rwh_w is not None:

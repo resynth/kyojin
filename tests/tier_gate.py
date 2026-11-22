@@ -8,14 +8,25 @@
             prefill an ~ctx-token prompt, then time greedy decode; reports tok/s plus store stats per phase.
 
 The store is switched on by the environment (EXL3_EXPERT_BUDGET_GIB), exactly as in production; unset = resident.
+Set EXL3_GTT_SYSFS to an amdgpu mem_info_gtt_used path to record GTT in the output; unset = omit.
 """
 import argparse, hashlib, json, os, sys, time
 
 ap = argparse.ArgumentParser()
-ap.add_argument("-m", "--model", default=os.path.expanduser("~/models/Qwen3.8-Flash-Next-EXL3"))
+ap.add_argument("-m", "--model", default=None)
 ap.add_argument("--out")
 ap.add_argument("--compare", nargs = 2)
 ap.add_argument("--mtp", action = "store_true")
+ap.add_argument("--num-draft", type = int, default = None,
+                help = "MTP depth for this arm; 0 = no drafter (same as omitting --mtp)")
+ap.add_argument("--expert-budget-gib", default = None,
+                help = "sets EXL3_EXPERT_BUDGET_GIB before Config construction (number or 'auto')")
+ap.add_argument("--device", default = os.environ.get("EXL3_LOAD_DEVICE") or None,
+                help = "load the whole model on this device (cuda:N); default = the loader's autosplit. "
+                       "A resident reference of a pack that nearly fills the box needs cuda:0")
+ap.add_argument("--mtp-tier", choices = ("shared", "resident", "defer"),
+                default = "shared",
+                help = "MTP expert tier mode: shared / resident / defer")
 ap.add_argument("--prompts", type = int, default = 3)
 ap.add_argument("-n", "--num_tokens", type = int, default = 48)
 ap.add_argument("-c", "--cache", type = int, default = 4096)
@@ -24,6 +35,13 @@ ap.add_argument("--measure", action = "store_true")
 ap.add_argument("--ctx", type = int, default = 8192)
 ap.add_argument("--no-hash", action = "store_true")
 args = ap.parse_args()
+if args.compare is None and not args.model:
+    ap.error("-m/--model is required unless --compare is given")
+if args.mtp_tier not in ("shared", "resident", "defer"):
+    ap.error(f"--mtp-tier must be shared, resident or defer, not {args.mtp_tier!r}")
+if args.expert_budget_gib is not None:
+    os.environ["EXL3_EXPERT_BUDGET_GIB"] = str(args.expert_budget_gib)
+use_mtp = args.mtp if args.num_draft is None else args.num_draft > 0
 
 PROMPTS = [
     "The capital of France is",
@@ -85,24 +103,68 @@ if not args.no_hash:
     _wrap("prefill")
 
 
+def _mem_snapshot():
+    snap = {"torch_gib": torch.cuda.memory_allocated() / 2**30}
+    gtt_path = os.environ.get("EXL3_GTT_SYSFS")
+    if gtt_path:
+        try:
+            snap["gtt_gib"] = int(open(gtt_path).read()) / 2**30
+        except OSError:
+            pass
+    try:
+        for line in open("/proc/meminfo"):
+            if line.startswith("MemAvailable:"):
+                snap["host_avail_gib"] = int(line.split()[1]) / 2**20
+                break
+    except OSError:
+        pass
+    return snap
+
+
 def main():
+    from exllamav3.modules.expert_store import (
+        get_store, plan_tier, reduce_budget_for_resident, resident_budget_hold, restore_budget,
+    )
     t0 = time.time()
     config = Config.from_directory(args.model)
     model = Model.from_config(config)
     tokenizer = Tokenizer.from_config(config)
-    NDT = args.num_draft_tokens
-    cache = Cache(model, max_num_tokens = args.cache, max_history = NDT if args.mtp else 0)
-    model.load(progressbar = False)
+    NDT = args.num_draft_tokens if args.num_draft is None else max(args.num_draft, 1)
+    cache = Cache(model, max_num_tokens = args.cache, max_history = NDT if use_mtp else 0)
     draft_model = draft_cache = None
-    if args.mtp:
+    if use_mtp:
         draft_model = Model.from_config(config, component = "mtp")
         draft_cache = Cache(draft_model, max_num_tokens = args.cache, max_history = NDT)
-        draft_model.load(progressbar = False)
+    tier_on = os.environ.get("EXL3_EXPERT_BUDGET_GIB", "") != ""
+    prev_budget = None
+    budget_shifted = False
+    deferred = False
+    if tier_on and use_mtp and args.mtp_tier == "resident":
+        mtp_plan = plan_tier([draft_model], "cuda:0")
+        if mtp_plan.expert_bytes:
+            prev_budget = reduce_budget_for_resident(mtp_plan.expert_bytes)
+            budget_shifted = True
+    if tier_on and use_mtp and args.mtp_tier == "defer":
+        os.environ["EXL3_EXPERT_DEFER_FINALIZE"] = "1"
+        deferred = True
+    model.load(progressbar = False, **({"device": args.device} if args.device else {}))
+    if use_mtp:
+        if budget_shifted:
+            with resident_budget_hold():
+                draft_model.load(progressbar = False, **({"device": args.device} if args.device else {}))
+            restore_budget(prev_budget)
+        else:
+            draft_model.load(progressbar = False, **({"device": args.device} if args.device else {}))
+    if deferred:
+        get_store(config).finalize()
+        os.environ.pop("EXL3_EXPERT_DEFER_FINALIZE", None)
     load_s = time.time() - t0
+    mem_after_load = _mem_snapshot()
     store = getattr(config, "_expert_store", None)
-    print(f"loaded in {load_s:.1f}s  store={'ON' if store else 'off'}  mem {torch.cuda.memory_allocated() / 2**30:.1f} GiB", flush = True)
+    print(f"loaded in {load_s:.1f}s  store={'ON' if store else 'off'}  mtp-tier={args.mtp_tier}  "
+          f"mem {torch.cuda.memory_allocated() / 2**30:.1f} GiB", flush = True)
     gen = Generator(model = model, cache = cache, tokenizer = tokenizer, draft_model = draft_model,
-                    draft_cache = draft_cache, **({"num_draft_tokens": NDT} if args.mtp else {}))
+                    draft_cache = draft_cache, **({"num_draft_tokens": NDT} if use_mtp else {}))
 
     def run(ids, n):
         HASHES.clear()
@@ -123,8 +185,9 @@ def main():
         t_end = time.time()
         return toks, t_start, t_first, t_end, acc, rej
 
-    out = {"mtp": args.mtp, "env": {k: v for k, v in os.environ.items() if k.startswith("EXL3_EXPERT")},
-           "load_s": load_s, "prompts": []}
+    out = {"mtp": use_mtp, "mtp_tier": args.mtp_tier,
+           "env": {k: v for k, v in os.environ.items() if k.startswith("EXL3_EXPERT")},
+           "load_s": load_s, "mem_after_load": mem_after_load, "prompts": []}
     if not args.measure:
         for p in PROMPTS[:args.prompts]:
             ids = tokenizer.encode(p, add_bos = True)
@@ -156,6 +219,7 @@ def main():
         print("prefill stats", st_pf, flush = True)
         print("decode  stats", st_dec, flush = True)
     out["mem_gib"] = torch.cuda.memory_allocated() / 2**30
+    out["mem_at_end"] = _mem_snapshot()
     if store:
         out["store_stats_total"] = store.stats()
     if args.out:

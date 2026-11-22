@@ -69,6 +69,30 @@ full encode (a self-test at start-up turns the cache off where they would not). 
 ### `KYO_TOKCACHE_CHECK` (default: unset)
 `1` also runs the full encode for every request and compares the ids. For debugging.
 
+## Routed-expert SSD tier
+
+`exllamav3/modules/expert_store.py` keeps a hot set of MoE experts resident and reads the rest from the
+checkpoint with O_DIRECT. Off unless the budget is set. Do not combine the tier with a layer split.
+
+### `EXL3_EXPERT_BUDGET_GIB` (default: unset = tier off)
+GiB of expert slot pools, or `auto`. `auto` is resolved at the end of the load from free device memory
+and host `MemAvailable`, minus `EXL3_EXPERT_RESERVE_GIB` and the staging ring; the single-device
+preflight cannot plan it and skips with a warning. A resident component refuses `auto`.
+
+### `EXL3_EXPERT_RING` (default: `320`)
+Pinned staging **entries**, not bytes. One entry is the aligned read span of the largest expert slot;
+the load report prints the slot size, so the ring cost is entries times that size.
+
+### `EXL3_EXPERT_DEFER_FINALIZE` (default: `0`)
+`1` makes a component load skip the store's pool allocation. The caller loads every component that
+registers experts and calls `get_store(config).finalize()` once, so a size class is sized from all of
+its layers instead of the first one. The caller clears it after the explicit finalize.
+
+### Gate decline
+A transformer block whose MLP is tiered is never captured as a decode graph (`BlockGraph` decline
+`expert_tier`): `ExpertStore.prepare()` cannot run inside a stream capture and a captured graph would
+bake the slot pointers in.
+
 ## Attention
 
 ### `EXL3_BC_ATTN` (default: `1`)
@@ -1417,6 +1441,7 @@ The same lane also exports `EXL3_HOST_LEAN`, `EXL3_HOST_CUTS`, `EXL3_LOAD_DEVICE
 | `EXL3_SPEC_TYPICAL` | `0` | Relaxed ("typical") acceptance of argmax drafts for sampled requests (temperature above 0, MTP drafter): a draft is also kept when its probability under the sampling law (top-k / top-p cuts, then temperature) is at least min(eps, delta * exp(-H)), H being the entropy of that law; tokens cut by the filters are never kept. Greedy requests and `0` are unchanged bit for bit. `EXL3_SPEC_TYPICAL_EPS` (0.09) and `EXL3_SPEC_TYPICAL_DELTA` (0.3) tune it; `EXL3_SPEC_TYPICAL_HMAX` (unset = off): entropy gate in nats; a non-matching draft is relaxed only at rows where the entropy H of the sampling law is at most this value, on top of the threshold above (relaxation is then skipped at high-entropy choice points; the repetition check is unchanged). `EXL3_SPEC_TYPICAL_FILE` (test only) switches it at run time. `EXL3_SPEC_TYPICAL_LOOKUP` (`rep`): the relaxed rule applies to every draft source (model head, and copies of the prompt / tool outputs), except for a draft token that would complete an 8-token n-gram already seen at least twice in the job's last 512 generated tokens (`EXL3_SPEC_TYPICAL_REP_N`, `EXL3_SPEC_TYPICAL_REP_W`): that one is accepted by equality only, so a sampled job is not pulled around its own loop. `0`: copied drafts exact, relaxed for model-head drafts only; `1`: relaxed for every source with no check (old behaviour). Greedy requests are unchanged. Real Hermes turns: Qwen 3.8 Flash-Next iGPU 55.1 to 58.8 tok/s, Qwen 3.8 27B RTX 3090 88.9 to 116.3 tok/s; GSM8K and HumanEval unchanged. |
 | `EXL3_SPEC_TYPICAL_COOLDOWN` | `512` | Adaptive loop control for the relaxed acceptance of `EXL3_SPEC_TYPICAL` (tokens, `0` = off, read per round; sampled requests only). When a request shows an early loop signal, it accepts drafts by exact equality (no relaxed rule, model-head and copied drafts alike) for the next window of its own generated tokens, then relaxes again; a re-trigger while the window is open or within the next window doubles it (cap 16384), and signals less than 64 tokens apart count once. Signals: a draft refused by the repetition check above, and (Qwen server) a thinking-text line of at least 40 non-space characters, outside code fences, seen a second time in the last 16K characters. Nothing changes while no signal fires (greedy output and acceptance are byte-identical). Counters in `GET /health` under `spec_typical`: `cooldown_triggers`, `cooldown_tokens`. |
 | `EXL3_SPEC_TYPICAL_REWIND` | `3` | Rewinds per reply when the loop signal above fires inside an open think block (`0` = off, only the exact-acceptance window applies; read per round). The Qwen server cuts the reply back to just before the first copy of the repeated span (the first occurrence of the refused n-gram, or of the repeated line), drops those tokens, continues from there with a new sampling seed and the exact-acceptance window, and the client text is retracted. The kept thinking is replayed through the prompt cache. The dropped tokens still count against `max_tokens`. After the cap the loop guard closes the think block as before. Never applies to the answer or a tool call, to a request without a think block, or when the think state is unknown. Counters in `GET /health` under `spec_typical`: `rewinds`, `rewound_tokens`. |
+| `KYOJIN_GLM_MTP_TIER` | `shared` | Default of `--mtp-tier` for a tiered load: `shared` (the target finalizes first and the head shares its pool when the size class exists), `resident` (head experts load normally and their bytes leave the pool budget) or `defer` (target and head register before one finalize). |
 | `EXL3_GLM_SLOTS` | `0` (one recurrent state slot per session) | Minimum number of recurrent state slots the GLM server allocates. The default sizes them to `--sessions`, which frees about 6 GiB of GPU memory at one session. `16` restores the earlier layout. |
 | `EXL3_GC_FREEZE` | Qwen server `1`, GLM server `0` | Moves the loaded model and tokenizer objects out of the Python garbage collector before the first generator is built. Without it, rebuilding the generator (for example after a `cache_salt` change) pays a collector pass of about 0.5 s inside the time to first token. `0` leaves them in the collector. |
 

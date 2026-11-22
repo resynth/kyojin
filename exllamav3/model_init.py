@@ -385,11 +385,14 @@ def init(
             printp(not quiet, f" -- layer split: auto chose {text_map.part0_layers} part0 layer(s)")
     elif single_device and not args.tensor_parallel:
         # Single-device loads use the same automatic preflight; KYOJIN_OOM_GUARD=off
-        # disables it.
+        # disables it. A tiered load (EXL3_EXPERT_BUDGET_GIB) subtracts the routed
+        # experts of every component the store registers instead of their weights.
         from .device_map import check_single_device_guard
         extras = [(draft_model, draft_config or config, draft_cache)] if draft_model is not None else []
+        tier = tuple(range(1 + len(extras))) if os.environ.get("EXL3_EXPERT_BUDGET_GIB", "") != "" else ()
         check_single_device_guard(model, config, cache, single_device,
                                   extra_components = extras,
+                                  tier_components = tier,
                                   logger = lambda m: printp(not quiet, m))
 
     # Parallelism options

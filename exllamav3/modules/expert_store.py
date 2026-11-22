@@ -40,12 +40,14 @@ from __future__ import annotations
 
 import atexit
 import collections
+import contextlib
 import json
 import os
 import re
 import threading
 import time
 from concurrent.futures import CancelledError
+from dataclasses import dataclass
 
 import numpy as np
 import torch
@@ -77,12 +79,180 @@ def enabled() -> bool:
     return budget_gib() is not None
 
 
+def defer_finalize_enabled() -> bool:
+    """EXL3_EXPERT_DEFER_FINALIZE=1: a component load does not allocate the pools.
+
+    The caller loads every component that registers experts and calls
+    ``get_store(config).finalize()`` once, so one finalize sees every size class and
+    sizes the class from all of its layers instead of from the first one.
+    """
+    return os.environ.get("EXL3_EXPERT_DEFER_FINALIZE", "0") == "1"
+
+
+def finalize_at_load_end(config):
+    """The store finalize of one component load, or None while finalization is deferred."""
+    st = getattr(config, "_expert_store", None)
+    if st is None or defer_finalize_enabled():
+        return None
+    st.finalize()
+    return st
+
+
+def reduce_budget_for_resident(resident_bytes: int) -> str | None:
+    """Shrink EXL3_EXPERT_BUDGET_GIB by the bytes a component loads resident instead.
+
+    A resident component keeps its experts in the weight set, so the tiered pool must
+    give those bytes up or the requested total expert memory would be exceeded by them.
+    Returns the previous environment value for ``restore_budget``; ``auto`` is refused
+    because the store cannot know the pool size before the load.
+    """
+    cur = os.environ.get("EXL3_EXPERT_BUDGET_GIB")
+    if cur is None or resident_bytes <= 0:
+        return cur
+    if cur.strip().lower() == "auto":
+        raise ValueError("resident experts need an explicit EXL3_EXPERT_BUDGET_GIB "
+                         "(the auto pool is sized after the load and cannot give their bytes up)")
+    gib = float(cur) - int(resident_bytes) / (1 << 30)
+    if gib <= 0:
+        raise ValueError(f"EXL3_EXPERT_BUDGET_GIB={cur} leaves no pool after the resident "
+                         f"experts ({resident_bytes / 2**30:.2f} GiB)")
+    os.environ["EXL3_EXPERT_BUDGET_GIB"] = repr(gib)
+    return cur
+
+
+def restore_budget(previous: str | None) -> None:
+    if previous is not None:
+        os.environ["EXL3_EXPERT_BUDGET_GIB"] = previous
+
+
+@contextlib.contextmanager
+def resident_budget_hold():
+    """Hide the tier budget for one component load (a resident component loads its experts)."""
+    saved = os.environ.pop("EXL3_EXPERT_BUDGET_GIB", None)
+    try:
+        yield
+    finally:
+        if saved is not None:
+            os.environ["EXL3_EXPERT_BUDGET_GIB"] = saved
+
+
 def _ceil(x: int, a: int) -> int:
     return (x + a - 1) // a * a
 
 
+@dataclass(frozen = True)
+class TierPlan:
+    """Header-only estimate of one single-device tiered load, for the preflight guard.
+
+    ``component_expert_bytes[i]`` is the routed-expert storage of component i that the
+    store will not load, so it leaves that component's weight sum. ``pool_bytes`` is
+    what the requested budget may allocate (0 for ``auto``, which is resolved after the
+    load) and ``ring_bytes`` the pinned staging ring. A component that is not tiered
+    (for example a resident head) keeps its expert bytes in the weight sum.
+    """
+
+    component_expert_bytes: tuple = ()
+    pool_bytes: int = 0
+    ring_bytes: int = 0
+    slot_bytes: int = 0
+    modules: int = 0
+    auto: bool = False
+
+    @property
+    def expert_bytes(self) -> int:
+        return int(sum(self.component_expert_bytes))
+
+
+def _walk_modules(model) -> list:
+    out = []
+    stack = list(getattr(model, "modules", ()) or ())
+    while stack:
+        m = stack.pop()
+        out.append(m)
+        stack.extend(getattr(m, "modules", ()) or ())
+    return out
+
+
+def _expert_slot_bytes(sizes) -> int:
+    return _ceil(sum(_ceil(int(s), SLOT_ALIGN) for s in sizes), SLOT_ALIGN)
+
+
+def tier_eligible(module, device) -> bool:
+    """Whether ``BlockSparseMLP.load`` may register this layer's experts with the store.
+
+    One gate for the load (``_tier_register``) and the preflight (``plan_tier``): a CUDA
+    device, no CPU split/offload, and the budget env set. ``probe()`` then decides whether
+    the layer's tensor layout is supported.
+    """
+    if device is None:
+        return False
+    try:
+        if torch.device(device).type != "cuda":
+            return False
+    except (TypeError, ValueError):
+        return False
+    return not (getattr(module, "cpu_split_first", None) is not None or
+                getattr(module, "cpu_offload", False) or
+                os.environ.get("EXL3_EXPERT_BUDGET_GIB", "") == "")
+
+
+def plan_tier(components, device = "cuda:0") -> TierPlan:
+    """Estimate a tiered load from safetensors headers only (no weights touched).
+
+    Eligibility is ``BlockSparseMLP._tier_register``'s via ``tier_eligible``. A rejected
+    layer prints ``stays resident`` and keeps its bytes in the weight sum.
+    """
+    owners = tuple(components)
+    zero = tuple(0 for _ in owners)
+    dev = torch.device(device)
+    if dev.type != "cuda" or not enabled():
+        return TierPlan(component_expert_bytes = zero)
+    bg = budget_gib()
+    auto = bg == float("inf")
+    budget_bytes = 0 if auto else int(bg * (1 << 30))
+    per = [0] * len(owners)
+    slot_bytes = 0
+    modules = 0
+    for i, model in enumerate(owners):
+        for m in _walk_modules(model):
+            if not all(hasattr(m, a) for a in ("gates", "ups", "downs", "num_experts")):
+                continue
+            if not tier_eligible(m, device):
+                continue
+            stc = getattr(getattr(m, "config", None), "stc", None)
+            if stc is None:
+                continue
+            planner = object.__new__(ExpertStore)
+            planner.files = []
+            planner.file_ids = {}
+            groups = planner.probe(m, device)
+            if groups is None:
+                continue
+            modules += 1
+            layer_bytes = 0
+            try:
+                for lin in list(m.gates) + list(m.ups) + list(m.downs):
+                    s = stc.find_stc(lin.key) if hasattr(stc, "find_stc") else stc
+                    layer_bytes += sum(int(x) for x in s.get_tensor_sizes(lin.key))
+            except Exception:                                    # noqa: BLE001 - header shape differs
+                layer_bytes = sum(int(len(g["ids"]) * sum(g["sizes"])) for g in groups)
+            per[i] += layer_bytes
+            slot_bytes = max(slot_bytes, max(_expert_slot_bytes(g["sizes"]) for g in groups))
+    if not modules:
+        return TierPlan(component_expert_bytes = tuple(per), auto = auto)
+    ring_entries = max(0, int(os.environ.get("EXL3_EXPERT_RING", "320")))
+    return TierPlan(
+        component_expert_bytes = tuple(per),
+        pool_bytes = int(budget_bytes),
+        ring_bytes = ring_entries * slot_bytes,
+        slot_bytes = int(slot_bytes),
+        modules = modules,
+        auto = auto,
+    )
+
+
 def get_store(config):
-    """The store of this Config (one per checkpoint, shared by the main model and the MTP head)."""
+    """The store of this Config (one per checkpoint, shared by its components)."""
     st = getattr(config, "_expert_store", None)
     if st is None:
         st = ExpertStore(config)

@@ -645,10 +645,11 @@ class Model(Model_TPMixin, Model_LSMixin):
         g_tensor_cache.drop_all()
 
         # Tiered experts (EXL3_EXPERT_BUDGET_GIB): the layers only registered their experts while loading; allocate
-        # the slot pools now, after the cache and every other allocation of the load
-        _st = getattr(self.config, "_expert_store", None)
-        if _st is not None:
-            _st.finalize()
+        # the slot pools now, after the cache and every other allocation of the load. EXL3_EXPERT_DEFER_FINALIZE=1
+        # keeps them unallocated until the caller has loaded every component (see expert_store.plan_tier).
+        if getattr(self.config, "_expert_store", None) is not None:
+            from ..modules.expert_store import finalize_at_load_end
+            finalize_at_load_end(self.config)
 
         # Mark every attached cache usable.
         for ref in self.cache_weakrefs.values():

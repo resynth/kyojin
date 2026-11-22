@@ -26,6 +26,9 @@ Based on [sdougbrown/exllamav3](https://github.com/sdougbrown/exllamav3) branch 
 - **SAD trellis decode** on gfx1151 (`v_sad_u8` gate was gfx12-only): −3–4 % kernel time.
 - **CPU expert offload** port (`moe_cpu_host.py`, `block_sparse_mlp*.py`, `moe_handoff_amdgpu.cu`):
   loads and runs; measured net loss on unified memory. Default off (`-mcs 0`).
+- **Routed-expert SSD tier** (`expert_store.py`, `EXL3_EXPERT_BUDGET_GIB`): keeps a hot expert set
+  resident and reads the cold experts from the pack. See the tier entries in [env_vars.md](env_vars.md).
+  Split + tier is not supported in one load.
 - **Build-time kernel variants** via `EXL3_HIP_DEFINES` (setup.py): `EXL3_HIP_PF_AFTER_STAGE`,
   `EXL3_MUL1_DECODE_DOT4`, `EXL3_HIP_A_RING`. All measured null (±2 %) — see below.
 - Env knobs: `EXL3_MOE_CFG`, `EXL3_HIP_PREFILL_MIN_ROWS`, `EXL3_HIP_SKINNY_GEMM`, `EXL3_HIP_GR_MIX_Q8`,

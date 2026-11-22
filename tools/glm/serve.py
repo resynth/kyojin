@@ -58,6 +58,11 @@ EH_SIDECAR_IN_PACK = "mtp_eh_proj.st"
 # always wins.
 GLM_LONG_CTX = 65536
 GLM_LONG_CTX_AUTO_CAP = 5
+# --mtp-tier / KYOJIN_GLM_MTP_TIER: how the head's routed experts share the tiered
+# store. shared = the target finalizes first and the head shares its pool when the size
+# class exists; resident = head experts stay in the weight set; defer = target and head
+# register before the single finalize, so the class is sized for both components.
+MTP_TIER_MODES = ("shared", "resident", "defer")
 
 
 def _glm_small_kda_part0(part0_arch: str | None) -> bool:
@@ -701,7 +706,8 @@ class ResidentEngine:
                  part0_layers: int | str = 0, part0_device: str | None = None,
                  part1_device: str | None = None,
                  endcaps: bool = True, part0_reserve_gb: float = 1.2,
-                 split_settings: SplitSettings | None = None):
+                 split_settings: SplitSettings | None = None,
+                 mtp_tier: str = "shared"):
         import torch
         from exllamav3 import Cache, Config, Generator, Job, Model, Tokenizer
         from exllamav3.generator import generator as GM
@@ -709,6 +715,8 @@ class ResidentEngine:
         torch.set_grad_enabled(False)
         self.torch = torch
         self.Job = Job
+        if mtp_tier not in MTP_TIER_MODES:
+            raise ValueError(f"mtp_tier must be one of {MTP_TIER_MODES}, not {mtp_tier!r}")
         # EXL3_GLM_DYN = "window,confidence": the Generator's confidence-calibrated draft stop (dynamic_draft_tokens) for the
         # MTP drafter, `window` drafted tokens at most per round, drafting stops when the estimated probability that the next
         # position still contributes falls below `confidence`. Overrides --num-draft. "0" = fixed --num-draft depth
@@ -821,6 +829,10 @@ class ResidentEngine:
                     # fail startup rather than leave a partial SplitPlan declaration behind.
                     self.split.add("vision", vision_tower, config=self.config, load_order=2)
         startup_health.stage("target weights")
+        # Tier bookkeeping exists on every path so the MTP load can test it (split runs are tier-off).
+        self._tier_prev_budget = None
+        self._tier_budget_shifted = False
+        self._tier_defer = False
         if self.split.enabled:
             # Auto-N needs the cache sizes and the target's actual bytes; the cache exists now.
             self.split_map = self.split.add("text", self.model, config=self.config,
@@ -844,16 +856,52 @@ class ResidentEngine:
                             callback=startup_health.load_callback(), max_chunk_size=4096)
         else:
             from exllamav3.device_map import check_single_device_guard
+            from exllamav3.modules.expert_store import (
+                plan_tier, reduce_budget_for_resident, resident_budget_hold,
+                restore_budget,
+            )
             extras = []
             if draft_model is not None:
                 extras.append((draft_model, self.config, draft_cache))
             if vision_tower is not None:
                 extras.append((vision_tower, self.config, None))
-            check_single_device_guard(self.model, self.config, self.cache, "cuda:0",
-                                      guard_mode=split_settings.guard_mode,
-                                      extra_components=extras,
-                                      logger=lambda m: print(f"serve: {m}", flush=True))
-            self.model.load(device="cuda:0", progressbar=False, callback=startup_health.load_callback())
+            tier_on = os.environ.get("EXL3_EXPERT_BUDGET_GIB", "") != ""
+            self._tier_prev_budget = None
+            self._tier_budget_shifted = False
+            self._tier_defer = bool(tier_on and num_draft > 0 and mtp_tier == "defer")
+            if tier_on and num_draft > 0 and mtp_tier == "resident":
+                # MTP experts load normally: give their bytes up from the text pool so the
+                # requested budget still describes all expert memory on the device.
+                mtp_plan = plan_tier([draft_model], "cuda:0")
+                if mtp_plan.expert_bytes:
+                    print(f"serve: expert tier: mtp resident, {mtp_plan.expert_bytes / 2**30:.2f} GiB "
+                          f"of MTP experts stay in the weight set", flush=True)
+                    self._tier_prev_budget = reduce_budget_for_resident(mtp_plan.expert_bytes)
+                    self._tier_budget_shifted = True
+            if self._tier_defer:
+                os.environ["EXL3_EXPERT_DEFER_FINALIZE"] = "1"
+                print("serve: expert tier: defer finalize (one store for text and MTP)", flush=True)
+            tier_components = ()
+            if tier_on:
+                tier_components = [0]
+                if draft_model is not None and mtp_tier in ("shared", "defer"):
+                    tier_components.append(1)
+            elif mtp_tier != "shared":
+                print(f"serve: --mtp-tier {mtp_tier} has no effect without EXL3_EXPERT_BUDGET_GIB "
+                      "or --expert-budget-gib", flush=True)
+            try:
+                check_single_device_guard(self.model, self.config, self.cache, "cuda:0",
+                                          guard_mode=split_settings.guard_mode,
+                                          extra_components=extras,
+                                          tier_components=tier_components,
+                                          logger=lambda m: print(f"serve: {m}", flush=True))
+                self.model.load(device="cuda:0", progressbar=False, callback=startup_health.load_callback())
+            except BaseException:
+                if self._tier_budget_shifted:
+                    restore_budget(self._tier_prev_budget)
+                    self._tier_prev_budget = None
+                os.environ.pop("EXL3_EXPERT_DEFER_FINALIZE", None)
+                raise
         if num_draft > 0:
             self.draft_model = draft_model
             self.draft_cache = draft_cache
@@ -862,7 +910,16 @@ class ResidentEngine:
                 self.split.load("mtp", self.draft_model, progressbar=False,
                                 callback=startup_health.load_callback(), max_chunk_size=4096)
             else:
-                self.draft_model.load(device="cuda:0", progressbar=False, callback=startup_health.load_callback())
+                if self._tier_budget_shifted:
+                    # No budget visible here: the MTP layers load their experts resident.
+                    with resident_budget_hold():
+                        self.draft_model.load(device="cuda:0", progressbar=False,
+                                              callback=startup_health.load_callback())
+                    restore_budget(self._tier_prev_budget)
+                    self._tier_prev_budget = None
+                    self._tier_budget_shifted = False
+                else:
+                    self.draft_model.load(device="cuda:0", progressbar=False, callback=startup_health.load_callback())
         else:   # --num-draft 0: plain decode, no drafter
             self.draft_model = self.draft_cache = None
         self.vision = None
@@ -881,6 +938,14 @@ class ResidentEngine:
             print(f"serve: vision tower not loaded ({type(vision_error).__name__}: {vision_error}); image input disabled",
                   flush=True)
         self.supports_vision = self.vision is not None
+        if self._tier_defer:
+            # One finalize after every component registered: the head's class is sized
+            # together with the target's instead of sharing the target's pool.
+            from exllamav3.modules.expert_store import get_store
+            get_store(self.config).finalize()
+            os.environ.pop("EXL3_EXPERT_DEFER_FINALIZE", None)
+            self._tier_defer = False
+            print("serve: expert tier: deferred finalize complete", flush=True)
         if self.split.enabled:
             extra = []
             if self.draft_model is not None:
@@ -2265,6 +2330,15 @@ def main() -> None:
                         help="a request resumed from a cached page checkpoint gives the same greedy text as its cold prefill: "
                              "plain prefill chunks (EXL3_PREFILL_BIG_TAIL=0), about 5-12 %% slower cold prefill at 7-14K tokens")
     parser.add_argument("--num-draft", type=int, default=2, help="MTP draft tokens per round (2 = R=3 verify, round2 27/09)")
+    parser.add_argument("--expert-budget-gib", default=None,
+                        help="EXL3_EXPERT_BUDGET_GIB for the tiered expert store: GiB of routed-expert "
+                             "slot pools, or 'auto' (sized after the load; not accepted with "
+                             "--mtp-tier resident). Unset = experts load resident")
+    parser.add_argument("--mtp-tier", choices=MTP_TIER_MODES,
+                        default=os.environ.get("KYOJIN_GLM_MTP_TIER", "shared"),
+                        help="head experts in a tiered load: shared (default; the target finalizes first "
+                             "and the head shares its pool when the class exists), resident (head experts "
+                             "are not tiered) or defer (target and head register before one finalize)")
     parser.add_argument("--max-history", type=int, default=None, help="recurrent state history slots; default = --num-draft. Each extra slot costs ~2.15 GiB")
     parser.add_argument("--row-budget", type=int, default=None,
                         help="sessions > 1: cap verify rows per round (busy sessions x (draft depth + 1)) by lowering the draft depth, never below 1; "
@@ -2318,7 +2392,15 @@ def main() -> None:
     parser.add_argument("--default-reasoning-effort", choices=("low", "medium", "high", "max"), default=None,
                         help="thinking effort when a request omits it (default: medium)")
     args = parser.parse_args()
+    if args.mtp_tier not in MTP_TIER_MODES:
+        parser.error(f"--mtp-tier/KYOJIN_GLM_MTP_TIER must be one of {MTP_TIER_MODES}, not {args.mtp_tier!r}")
+    if args.expert_budget_gib is not None:
+        # Before Config/Model construction: the store reads the budget once, at creation.
+        os.environ["EXL3_EXPERT_BUDGET_GIB"] = str(args.expert_budget_gib)
     split_settings = settings_from_namespace(args)
+    if split_settings.enabled and os.environ.get("EXL3_EXPERT_BUDGET_GIB", "") != "":
+        parser.error("split and the tiered expert store are not supported in one load: "
+                     "unset EXL3_EXPERT_BUDGET_GIB / --expert-budget-gib for a split run")
     if split_settings.enabled:
         apply_split_env(split_settings, logger=lambda m: print(f"serve: {m}", flush=True))
     if args.kv_mode == "fp16":
@@ -2383,7 +2465,7 @@ def main() -> None:
                               image_cache_format=args.image_cache_format,
                               image_cache_dir=args.image_cache_dir, image_cache_dir_max_gb=args.image_cache_dir_max_gb,
                               image_cache_dir_lock_s=args.image_cache_dir_lock_s,
-                              split_settings=split_settings)
+                              split_settings=split_settings, mtp_tier=args.mtp_tier)
         engine.row_budget = (5 if args.row_budget is None else args.row_budget) if args.sessions > 1 else 0
         template = Path(args.chat_template or DEFAULT_TEMPLATE).expanduser().read_text(encoding="utf-8")
         print(mem_line("loaded"), flush=True)

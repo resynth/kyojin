@@ -404,30 +404,80 @@ def _cache_bytes_by_layer(cache) -> dict[int, int]:
     return out
 
 
-def component_weight_bytes(model, config = None, cache = None) -> tuple[int, int]:
-    """Actual weight and cache bytes of one component (read-only, no allocation)."""
+def component_weight_bytes(model, config = None, cache = None,
+                           expert_bytes: int = 0) -> tuple[int, int]:
+    """Actual weight and cache bytes of one component (read-only, no allocation).
+
+    ``expert_bytes`` is the routed-expert storage a tiered component will not load; it
+    is subtracted from the weight sum (see ``plan_tier``).
+    """
     stc = getattr(config, "stc", None) if config is not None else None
     weights = sum(_module_bytes(m, stc) for m in getattr(model, "modules", ())
                   if not getattr(m, "caps", {}).get("prefer_cpu"))
     layers = sum(1 for m in getattr(model, "modules", ())
                  if getattr(m, "layer_idx", None) is not None)
-    return int(weights), int(_cache_bytes_for(cache, layers))
+    return int(max(0, weights - int(expert_bytes))), int(_cache_bytes_for(cache, layers))
 
 
 def check_single_device_guard(model, config = None, cache = None, device = 0,
                               guard_mode: str | None = None,
-                              extra_components = (), arch: str = "", logger = print):
+                              extra_components = (), arch: str = "", logger = print,
+                              tier_components = ()):
     """Pre-flight guard for a single-device load.
 
     ``extra_components`` is an iterable of ``(model, config, cache)`` tuples for the
     drafter and vision tower that load on the same device after the target.
+
+    ``tier_components`` are indices into ``[target, *extra_components]`` whose routed
+    experts are served by the expert store (``expert_store.plan_tier``). Their expert
+    bytes leave the weight sum and the requested pool plus the staging ring take their
+    place, so the guard plans the memory the load will actually take. A component that
+    is not listed keeps its experts resident in the weight sum; a budget of ``auto``
+    cannot be planned before the load and skips the preflight with a warning.
     """
-    weights, cache_bytes = component_weight_bytes(model, config, cache)
-    for extra_model, extra_config, extra_cache in extra_components:
-        extra_weights, extra_cache_bytes = component_weight_bytes(
-            extra_model, extra_config, extra_cache)
-        weights += extra_weights
-        cache_bytes += extra_cache_bytes
+    components = [(model, config, cache), *list(extra_components)]
+    tier_idx = tuple(int(i) for i in tier_components)
+    tiers = None
+    modules = 0
+    pool_bytes = 0
+    ring_bytes = 0
+    expert_by_component: dict[int, int] = {}
+    if tier_idx:
+        from .modules.expert_store import plan_tier
+        # One pool per distinct Config (one store per checkpoint): a target and its
+        # head share one Config, a separately loaded drafter does not.
+        groups: dict[object, list[int]] = {}
+        for i in tier_idx:
+            component_config = components[i][1]
+            key = id(component_config) if component_config is not None else id(components[i][0])
+            groups.setdefault(key, []).append(i)
+        tiers = []
+        for group in groups.values():
+            plan = plan_tier([components[i][0] for i in group], device)
+            tiers.append(plan)
+            expert_by_component.update(zip(group, plan.component_expert_bytes))
+        if any(plan.auto and plan.modules for plan in tiers):
+            logger(" !! single-device preflight skipped: EXL3_EXPERT_BUDGET_GIB=auto is sized "
+                   "after the load; use an explicit budget for a tiered preflight")
+            return None
+        modules = sum(plan.modules for plan in tiers)
+        if modules:
+            expert_bytes = sum(plan.expert_bytes for plan in tiers)
+            pool_bytes = sum(plan.pool_bytes for plan in tiers)
+            ring_bytes = sum(plan.ring_bytes for plan in tiers)
+            logger(f" -- expert tier preflight: {modules} layer(s), "
+                   f"{expert_bytes / GIB:.2f} GiB of experts not loaded, pool "
+                   f"{pool_bytes / GIB:.2f} GiB, ring {ring_bytes / GIB:.2f} GiB")
+    weights = 0
+    cache_bytes = 0
+    for i, (component, component_config, component_cache) in enumerate(components):
+        component_weights, component_cache_bytes = component_weight_bytes(
+            component, component_config, component_cache,
+            expert_bytes = expert_by_component.get(i, 0))
+        weights += component_weights
+        cache_bytes += component_cache_bytes
+    if tiers is not None and modules:
+        weights += pool_bytes + ring_bytes
     policy = GuardPolicy.from_env(explicit_mode = guard_mode)
     return check_single_device(weights, cache_bytes, device, policy = policy,
                                arch = arch, logger = logger)

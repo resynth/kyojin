@@ -252,6 +252,11 @@ class BlockGraphRunner:
         plain-residual MLA block (MTP head), residual (bsz, seq, hidden) instead of an hc stack."""
         attn = self.block.attn
         mlp = self.block.mlp
+        # Tiered experts (EXL3_EXPERT_BUDGET_GIB): a capture would bake the slot pointers
+        # into the graph and ExpertStore.prepare() refuses to run inside a capture.
+        if getattr(mlp, "tier", None) is not None:
+            self.stats["declines"]["expert_tier"] += 1
+            return False
         # Batch-1 decode MoE (exl3_dec_router + exl3_dec_moe, GLM-5.3: E = 288, K 2): both launch
         # sync-free on device tables, so a rows == 1 block is capturable
         dec_moe_ok = BLOCK_GRAPH_DEC_MOE and getattr(mlp, "support_dec_moe", False) and \
