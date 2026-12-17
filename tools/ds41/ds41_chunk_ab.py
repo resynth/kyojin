@@ -12,7 +12,7 @@ ap.add_argument("--blocking", default="1,0", help="1 = row blocking on, 0 = off 
 a = ap.parse_args(); os.makedirs(a.out, exist_ok=True)
 from ds41_serving import build_model
 def mem(): return int([l for l in open("/proc/meminfo") if l.startswith("MemAvailable")][0].split()[1]) / 1048576
-m = build_model(a.pack, device="cuda:0", dtype="float16", layers=None, mtp=True, moe="auto", prefill_chunk=4096, engram_dir=a.engram_dir)
+m = build_model(a.pack, device="cuda:0", dtype="float16", layers=None, mtp=False, moe="auto", prefill_chunk=4096, engram_dir=a.engram_dir)
 blk = [b for b in m.pack_modules[0].modules if getattr(b, "tier", None) is not None]
 store = None
 if blk:
@@ -41,10 +41,16 @@ for L in [int(x) for x in a.lens.split(",")]:
             s = store.stats() if store else {}
             toks, pos = [], L
             lg = lg.float(); np.save(os.path.join(a.out, f"logits_{L}_{ch}_{bl}.npy"), lg.cpu().numpy())
+            if store: store.reset_stats()
+            t_dec = time.perf_counter()
             for _ in range(a.new):
                 tk = int(lg[0].argmax()); toks.append(tk)
                 lg, _ = m._forward(torch.tensor([[tk]]), pos, st, None, "last"); lg = lg.float(); pos += 1
+            dt_dec = time.perf_counter() - t_dec
+            s_dec = store.stats() if store else {}
             print(json.dumps({"L": L, "chunk": ch, "blocking": bl, "tok_s": round(L / dt, 1), "s": round(dt, 1),
+                              "dec_tok_s": round(a.new / dt_dec, 2), "dec_s": round(dt_dec, 2),
+                              "dec_read_gb": round(s_dec.get("bytes", 0) / 1e9, 2), "dec_hit": s_dec.get("hit_rate"),
                               "peak_gib": round(peak, 2), "read_gb": round(s.get("bytes", 0) / 1e9, 1), "hit": s.get("hit_rate"),
-                              "min_memavail": round(min(minm, mem()), 1), "toks": toks}), flush=True)
+                              "min_memavail": round(min(minm, mem()), 1), "memavail_end": round(mem(), 1), "toks": toks}), flush=True)
             del st

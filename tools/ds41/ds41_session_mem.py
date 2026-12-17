@@ -16,7 +16,7 @@ a = ap.parse_args()
 from ds41_serving import build_model
 from ds41_engine import HFTokenizer
 from ds41_model import PortEngine, TopPSampler
-m = build_model(a.pack, device="cuda:0", dtype="float16", layers=None, mtp=True, moe="auto", prefill_chunk=a.chunk, engram_dir=a.engram_dir)
+m = build_model(a.pack, device="cuda:0", dtype="float16", layers=None, mtp=(a.draft > 0), moe="auto", prefill_chunk=a.chunk, engram_dir=a.engram_dir)
 blk = [b for b in m.pack_modules[0].modules if getattr(b, "tier", None) is not None]
 from exllamav3.modules.expert_store import get_store
 store = get_store(blk[0].config)
