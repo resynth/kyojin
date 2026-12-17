@@ -9,10 +9,11 @@ Prefill is chunked (`prefill_chunk` tokens per pass), so a 100k-token prompt nee
 
 Loader options (`--engine-opt KEY=VALUE`): num_draft (set by --num-draft), device ("cuda:0"), dtype ("float16" default,
 "float32" for CPU checks), layers (first N trunk layers only: smoke), mtp (false: skip the dspark stages), moe ("auto" or
-"loop"), prefill_chunk (2048), engram_dir (folder with `layers.N.engram.embed.{weight,scale}.bin` when the shards do not hold
+"loop"), prefill_chunk (2048; with the SSD expert tier a longer prompt is prefilled in EXL3_TIER_PF_CHUNK-row passes,
+default: the prefill chunk itself, ds41_env.sh couples it to DS41_CHUNK), engram_dir (folder with `layers.N.engram.embed.{weight,scale}.bin` when the shards do not hold
 the tables), threads (CPU torch threads), seed, draft_auto (auto draft length, set by --draft-auto),
 draft_conf_threshold (stop drafting below this confidence probability, set by --draft-conf), vision (auto | true | false:
-image input when the pack holds the vision tower), vision_device, vision_dtype (bfloat16), vision_cache (8).
+image input when the pack holds the vision tower), vision_device, vision_dtype (bfloat16), vision_cache (8). Unknown options are warned and ignored (DS41_STRICT_ENGINE_OPTS=1 refuses them).
 """
 from __future__ import annotations
 
@@ -26,7 +27,7 @@ for _p in (HERE.parent.parent,):
     if str(_p) not in sys.path:
         sys.path.append(str(_p))
 
-from ds41_engine import HFTokenizer  # noqa: E402
+from ds41_engine import HFTokenizer, warn_unknown_options  # noqa: E402
 from ds41_model import PortEngine, _hf_eos, vision_kwargs  # noqa: E402
 
 
@@ -53,7 +54,8 @@ def load_model(path: str, ctx: int, *, num_draft: int = 0, device: str = "cuda:0
                layers: int | None = None, mtp: Any = True, moe: str = "auto", prefill_chunk: int = 2048,
                engram_dir: str | None = None, threads: int | None = None, seed: int | None = None,
                draft_auto: Any = False, draft_conf_threshold: float | None = None, vision: Any = "auto", vision_device: str | None = None,
-               vision_dtype: str = "bfloat16", vision_cache: int = 8, **_: Any) -> PortEngine:
+               vision_dtype: str = "bfloat16", vision_cache: int = 8, **unknown: Any) -> PortEngine:
+    warn_unknown_options("ds41_serving:load_model", unknown)
     import torch
     if threads:
         torch.set_num_threads(int(threads))

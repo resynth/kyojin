@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -553,3 +554,72 @@ def test_load_model_stub_and_missing_loader(tmp_path):
     with pytest.raises(eng.EngineUnavailable, match="--loader"):
         eng.load_model(str(tmp_path), 4096, loader="no_such_ds41_loader:load_model")
     assert isinstance(StubEngine(""), eng.Engine)
+
+
+# ---- --no-uncensor / unknown engine options -------------------------------------------------------------
+
+
+def run_main(monkeypatch, tmp_path, load_seen, *flags):
+    """serve.main() with a captured loader call, no listener and no event loop."""
+    def fake_load(path, ctx, loader=None, **opts):
+        load_seen.update(env=os.environ.get("EXL3_ABLIT_RUNTIME"), loader=loader, path=path, ctx=ctx, opts=opts)
+        return StubEngine("ok")
+    monkeypatch.setattr(serve.ds41_engine, "load_model", fake_load)
+    monkeypatch.setattr(serve.startup_health, "start", lambda *a, **k: None)
+    monkeypatch.setattr(serve.startup_health, "finish", lambda *a, **k: None)
+    monkeypatch.setattr(serve.web, "run_app", lambda *a, **k: None)
+    argv = ["serve.py", "--model", str(tmp_path), "--loader", "stub", *flags]
+    monkeypatch.setattr(sys, "argv", argv)
+    original = os.environ.get("EXL3_ABLIT_RUNTIME")
+    try:
+        serve.main()                  # main() writes EXL3_ABLIT_RUNTIME=off directly: restore it by hand
+    finally:
+        if original is None:
+            os.environ.pop("EXL3_ABLIT_RUNTIME", None)
+        else:
+            os.environ["EXL3_ABLIT_RUNTIME"] = original
+
+
+def test_no_uncensor_sets_the_env_before_load(tmp_path, monkeypatch):
+    seen: dict = {}
+    run_main(monkeypatch, tmp_path, seen, "--no-uncensor")
+    assert seen["env"] == "off" and seen["loader"] == "stub"
+
+
+def test_no_uncensor_beats_a_preset_env_path(tmp_path, monkeypatch):
+    monkeypatch.setenv("EXL3_ABLIT_RUNTIME", "/tmp/uncensor_spec.json")
+    seen: dict = {}
+    run_main(monkeypatch, tmp_path, seen, "--no-uncensor")
+    assert seen["env"] == "off"
+
+
+def test_without_the_flag_the_env_is_untouched(tmp_path, monkeypatch):
+    seen: dict = {}
+    run_main(monkeypatch, tmp_path, seen)
+    assert seen["env"] is None
+
+
+def test_unknown_engine_opt_warns_but_loads(tmp_path, capsys):
+    e = eng.load_model(str(tmp_path), 4096, loader="stub", replies="hey", prefil_chunk=1)
+    assert isinstance(e, StubEngine)
+    err = capsys.readouterr().err
+    assert "stub" in err and "prefil_chunk" in err and "unknown --engine-opt" in err
+
+
+def test_known_stub_engine_opts_stay_quiet(tmp_path, capsys):
+    eng.load_model(str(tmp_path), 4096, loader="stub", chunk=7, sessions=2, vision=False)
+    assert "unknown --engine-opt" not in capsys.readouterr().err
+
+
+def test_strict_engine_opts_refuse_unknown(tmp_path, monkeypatch):
+    monkeypatch.setenv("DS41_STRICT_ENGINE_OPTS", "1")
+    with pytest.raises(TypeError, match="prefil_chunk"):
+        eng.load_model(str(tmp_path), 4096, loader="stub", prefil_chunk=1)
+
+
+def test_warn_unknown_options_helper(capsys):
+    eng.warn_unknown_options("stub", set())
+    assert capsys.readouterr().err == ""
+    eng.warn_unknown_options("stub", {"b", "a"})
+    err = capsys.readouterr().err
+    assert "stub" in err and "a, b" in err and "unknown --engine-opt" in err

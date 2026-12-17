@@ -40,6 +40,13 @@ from ..modules.dsv41_fn import ds41_pf as _pf  # noqa: E402
 
 PF_ATTN_MIN_ROWS = 64        # shorter blocks (decode, speculative verify) keep the reference attention: spec == greedy
 
+
+def _tier_prefill_chunk(L: int, chunk: int, pf_chunk: int) -> int:
+    """Tiered prefill chunk: at least `chunk`, never above `max(chunk, pf_chunk)`."""
+    n = -(-L // max(chunk, pf_chunk))
+    return max(chunk, -(-L // n))
+
+
 class DSV41Serving(DSV41Model):
 
     def __init__(self, cfg: DSV41Config, source, provider=None, engram_store=None, token_map=None, multipliers=None,
@@ -766,8 +773,9 @@ class DSV41Serving(DSV41Model):
         if auto and L > chunk and self._tier_active():
             # SSD expert tier: every chunk re-reads the experts that are not resident (a chunk of >= 2048 rows picks nearly all of
             # them), whatever its size. A bigger chunk spreads the same reads over more rows, and over enough compute to hide them.
-            n = -(-L // max(chunk, int(os.environ.get("EXL3_TIER_PF_CHUNK", "32768"))))
-            chunk = max(chunk, -(-L // n))      # equal chunks: no short tail that would pay the full read again
+            # The PF chunk is the tier's target pass size; it defaults to the caller's chunk (ds41_env.sh couples it to DS41_CHUNK).
+            pf = int(os.environ.get("EXL3_TIER_PF_CHUNK", str(chunk)))
+            chunk = _tier_prefill_chunk(L, chunk, pf)   # equal chunks: no short tail that would pay the full read again
         if L <= chunk:
             return self._forward(input_ids, start_pos, st, None, "last", spans=spans)
         keep = self.cfg.sliding_window if keep_hidden is None else keep_hidden

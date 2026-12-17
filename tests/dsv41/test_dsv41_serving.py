@@ -438,3 +438,13 @@ def test_engram_row_blocks_equal_the_whole_chunk(world):
     assert h2.shape[1] == 5 and (h0[:, -5:] - h2).abs().max().item() <= 1e-5 * h0.abs().max().item() and (l0 - l2).abs().max().item() <= tol
     assert DSV41Serving._row_blocks(100, 32) == [(0, 25), (25, 50), (50, 75), (75, 100)]
     assert DSV41Serving._row_blocks(10, 32) == [(0, 10)]
+
+
+# ---- tier prefill chunk ---------------------------------------------------------------------------------
+def test_tier_prefill_chunk():
+    """The tier pass-size planner: at least `chunk`, never above max(chunk, pf_chunk), equal chunks, no surprise tail."""
+    from exllamav3.dsv41.serve_model import _tier_prefill_chunk as f
+    assert f(92160, 16384, 32768) == 30720          # 92K prompt at chunk 16K, PF 32K: 3 x 30720
+    assert f(92160, 32768, 16384) == 32768          # a smaller PF never shrinks the pass below the chunk
+    assert f(32768, 32768, 32768) == 32768
+    assert f(2000, 4096, 32768) == 4096             # a prompt under the chunk is one pass at the chunk

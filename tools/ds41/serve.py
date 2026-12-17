@@ -927,6 +927,8 @@ def main() -> None:
     parser.add_argument("--draft-conf", type=float, default=None, metavar="P",
                         help="stop drafting at the first slot whose DSpark confidence is below P (0 < P < 1). Passed as "
                              "draft_conf_threshold. Exact outputs; needs --num-draft or --draft-auto")
+    parser.add_argument("--no-uncensor", action="store_true",
+                        help="ignore a bundled uncensor_spec.json (same as EXL3_ABLIT_RUNTIME=off)")
     parser.add_argument("--default-temperature", type=float, default=None,
                         help="used when a request omits temperature (default: generation_config.json of the pack, else 1.0)")
     parser.add_argument("--default-top-p", type=float, default=None,
@@ -956,6 +958,8 @@ def main() -> None:
     if args.num_draft:
         engine_opts["num_draft"] = args.num_draft              # only when on: a loader without drafting never sees it
         print(f"serve: DSpark speculative decoding on, up to {args.num_draft} draft tokens per round", flush=True)
+    if args.no_uncensor:
+        os.environ["EXL3_ABLIT_RUNTIME"] = "off"
     if args.loader != "stub":
         startup_health.check_model_dir("serve", args.model, ("config.json", "tokenizer.json"))
     startup_health.start("ds41", ["model", "warm-up"], args.host, args.port, routes=ROUTES)

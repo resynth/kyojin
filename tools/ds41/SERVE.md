@@ -33,10 +33,11 @@ python3 tools/ds41/serve.py --model <model-folder> --loader stub --engine-opt re
 | `--host`, `--port` | `127.0.0.1`, `8000` | listen address |
 | `-c`, `--max-ctx` | `131072` | context window in tokens |
 | `--loader` | `ds41_model:load_model` | `module:function` that builds the engine; `stub` = canned replies |
-| `--engine-opt KEY=VALUE` | none | extra keyword argument for the loader (JSON value or plain string), repeatable |
+| `--engine-opt KEY=VALUE` | none | extra keyword argument for the loader (JSON value or plain string), repeatable; a key the loader does not know is warned and ignored (`DS41_STRICT_ENGINE_OPTS=1` refuses it) |
 | `--num-draft` | `0` (off) | DSpark speculative decoding: up to N draft tokens per round, N up to 10 (above the block size of 5 the drafter chains a second pass; the extra slots are a lower-quality guess, the output stays exact). Given to the loader as `num_draft` only when above 0 |
 | `--draft-auto` | off | Choose the draft length of each round from the running acceptance (1..4, at most `--num-draft`, which defaults to 4 here). Loader option `draft_auto=true`. Output unchanged |
 | `--draft-conf` | none | Stop drafting at the first slot whose DSpark confidence probability is below P (0 < P < 1). Loader option `draft_conf_threshold`. Output unchanged |
+| `--no-uncensor` | off | Ignore a bundled `uncensor_spec.json` (+ `uncensor_direction.st`) in the pack folder: the runtime refusal-direction projection (abliteration) hook is disabled, same as `EXL3_ABLIT_RUNTIME=off`. The flag wins over a pre-set `EXL3_ABLIT_RUNTIME` (drop the flag and unset the env to load an explicit spec path) |
 | `--default-temperature` | pack file, else `1.0` | used when a request omits `temperature` |
 | `--default-top-p` | pack file, else `1.0` | used when a request omits `top_p` |
 | `--default-max-tokens` | all free context | reply budget (thinking included) when a request omits it |

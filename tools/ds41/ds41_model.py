@@ -49,7 +49,7 @@ for _p in (HERE.parent.parent,):                       # the repo root, when run
         sys.path.append(str(_p))
 
 import dspark  # noqa: E402
-from ds41_engine import HFTokenizer  # noqa: E402
+from ds41_engine import HFTokenizer, warn_unknown_options  # noqa: E402
 
 EOS_TEXT = "<｜end▁of▁sentence｜>"
 USER_TEXT = "<｜User｜>"
@@ -594,8 +594,9 @@ def load_model(path: str, ctx: int, *, num_draft: int = 0, device: str | None = 
                seed: int | None = None, layers: int | None = None, moe: str = "auto", prefill_chunk: int = 2048,
                prefix_cache: bool = True, spec_hook: Any = None, draft_auto: Any = False,
                draft_conf_threshold: float | None = None, vision: Any = "auto", vision_device: str | None = None,
-               vision_dtype: str = "bfloat16", vision_cache: int = 8, **_: Any) -> PortEngine:
-    """`--loader ds41_model:load_model`. Unknown options are ignored (the server passes only what the command line gave)."""
+               vision_dtype: str = "bfloat16", vision_cache: int = 8, **unknown: Any) -> PortEngine:
+    """`--loader ds41_model:load_model`. Unknown options are warned and ignored (the server passes only what the command line gave)."""
+    warn_unknown_options("ds41_model:load_model", unknown)
     import torch
     if threads:
         torch.set_num_threads(int(threads))

@@ -10,12 +10,25 @@ from __future__ import annotations
 import asyncio
 import importlib
 import json
+import os
 import re
+import sys
 from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 DEFAULT_LOADER = "ds41_model:load_model"
+
+
+def warn_unknown_options(loader: str, unknown) -> None:
+    """Loader hook hygiene: an `--engine-opt` a loader does not know is silently dropped today; warn (or, with
+    DS41_STRICT_ENGINE_OPTS=1, refuse) so a typo like `prefil_chunk=` cannot quietly fall back to the default."""
+    if not unknown:
+        return
+    names = ", ".join(sorted(unknown))
+    if os.environ.get("DS41_STRICT_ENGINE_OPTS", "") == "1":
+        raise TypeError(f"loader {loader} does not know --engine-opt: {names}")
+    print(f"serve: warning: loader {loader} ignores unknown --engine-opt: {names}", file=sys.stderr, flush=True)
 
 SPECIAL_TOKENS = (
     "<｜begin▁of▁sentence｜>", "<｜end▁of▁sentence｜>", "<｜User｜>", "<｜Assistant｜>", "<｜System｜>",
@@ -116,6 +129,9 @@ class HFTokenizer:
 # ---- stub engine -----------------------------------------------------------------------------------------
 
 
+_STUB_OPTS = ("chunk", "sessions", "vision")    # the loader options StubEngine.from_model_dir forwards
+
+
 class StubEngine:
     """The Engine contract over canned replies.
 
@@ -153,8 +169,9 @@ class StubEngine:
                 tokenizer = HFTokenizer(tk)
             except Exception:                                       # noqa: BLE001  (no tokenizers library: bytes)
                 tokenizer = None
+        warn_unknown_options("stub", set(options) - {"replies", *_STUB_OPTS})
         return cls(replies, tokenizer=tokenizer, ctx=ctx,
-                   **{k: v for k, v in options.items() if k in ("chunk", "sessions", "vision")})
+                   **{k: v for k, v in options.items() if k in _STUB_OPTS})
 
     # -- tokenization --
     def count_tokens(self, text: str) -> int:
